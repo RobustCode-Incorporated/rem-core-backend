@@ -11,6 +11,8 @@ import { authRouter } from './routes/auth.routes';
 import { resellerRouter } from './routes/reseller.routes';
 import analyticsRoutes from './routes/analytics.routes';
 import { routeRouter } from './routes/route.routes';
+import { billingRouter } from './routes/billing.routes';
+import { flexpaieWebhook } from './controllers/flexpaie.controller';
 
 // Import des contrôleurs Stripe
 import { createCheckoutSession, handleStripeWebhook, deleteCompanyAccount } from './controllers/stripe.controller';
@@ -20,6 +22,8 @@ import { requireAuth } from './middlewares/auth.middleware';
 
 const logger = pino({ transport: { target: 'pino-pretty' } });
 const app = express();
+// Render sits behind a proxy: needed to know the request came over HTTPS (Secure cookie).
+app.set('trust proxy', 1);
 
 // Configuration CORS stricte pour la production REM
 app.use(cors({
@@ -53,7 +57,10 @@ app.use('/api/sales', salesRouter);
 app.use('/api/auth', authRouter);
 app.use('/api/resellers', resellerRouter);
 app.use('/api/analytics', analyticsRoutes);
-app.use('/api/route', routeRouter); // Proxy OSRM pour les itinéraires logistiques (globe gods-eye-view)
+app.use('/api/route', routeRouter);
+app.use('/api/billing', billingRouter); // Abonnements FlexPaie (RDC : mobile money + carte)
+// Callback FlexPaie : public, le paiement n'est appliqué qu'après vérification auprès de FlexPaie.
+app.post('/api/webhooks/flexpaie', flexpaieWebhook); // Proxy OSRM pour les itinéraires logistiques (globe gods-eye-view)
 
 // 💳 Routes de Facturation & Abonnements Stripe sécurisées
 // L'injection de requireAuth permet d'alimenter correctement req.user pour le contrôleur !

@@ -4,6 +4,8 @@ import jwt from 'jsonwebtoken';
 import { db } from '../config/db';
 import pino from 'pino';
 import { jwtSecret } from '../config/jwt';
+import { buildSession } from '../services/session.service';
+import { refreshFlexpaieAccess } from '../services/subscription.service';
 
 const logger = pino({ transport: { target: 'pino-pretty' } });
 const SALT_ROUNDS = 12;
@@ -75,6 +77,11 @@ export const loginUser = async (req: Request, res: Response): Promise<void> => {
     }
 
     const user = userResult.rows[0];
+    // Accounts created with Google or Microsoft have no password.
+    if (!user.password_hash) {
+      res.status(401).json({ message: 'Ce compte se connecte avec Google ou Microsoft.' });
+      return;
+    }
     const isPasswordValid = await bcrypt.compare(password, user.password_hash);
     
     if (!isPasswordValid) {
@@ -82,45 +89,7 @@ export const loginUser = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    // 🎯 AJOUT CRUCIAL : Récupération des informations de la compagnie pour le Frontend
-    const companyResult = await db.query(
-      'SELECT plan_type, is_premium, currency FROM companies WHERE id = $1',
-      [user.company_id]
-    );
-    const companyData = companyResult.rows[0] || {};
-
-    // Récupération de l'ID spécifique si c'est un revendeur
-    let resellerId = null;
-    if (user.role === 'RESELLER') {
-      const resellerData = await db.query('SELECT id FROM resellers WHERE email = $1', [email]);
-      if (resellerData.rowCount && resellerData.rowCount > 0) {
-        resellerId = resellerData.rows[0].id;
-      }
-    }
-
-    // Normalisation du payload : id au lieu de userId pour s'aligner avec le middleware
-    const token = jwt.sign(
-      { id: user.id, companyId: user.company_id, role: user.role, email: user.email },
-      jwtSecret(),
-      { expiresIn: '90d' }
-    );
-
-    res.status(200).json({
-      token,
-      user: { 
-        id: user.id, 
-        resellerId: resellerId, 
-        firstName: user.first_name, 
-        companyId: user.company_id, 
-        role: user.role 
-      },
-      // 🎯 Injection de la compagnie dans la réponse pour débloquer le routeur Vue
-      company: {
-        plan_type: companyData.plan_type || 'entrée',
-        is_premium: companyData.is_premium || false,
-        currency: companyData.currency || 'USD'
-      }
-    });
+    res.status(200).json(await buildSession(user));
   } catch (error) {
     logger.error(error, '[AUTH ERROR] Échec lors du login');
     res.status(500).json({ message: 'Erreur serveur.' });
@@ -207,8 +176,9 @@ export const getCompanyById = async (req: Request, res: Response): Promise<void>
   }
 
   try {
+    await refreshFlexpaieAccess(id);
     const companyQuery = await db.query(
-      'SELECT id, name, country, plan_type, chosen_plan, is_premium, currency, trial_ends_at FROM companies WHERE id = $1',
+      'SELECT id, name, country, plan_type, chosen_plan, is_premium, currency, trial_ends_at, billing_provider, paid_until FROM companies WHERE id = $1',
       [id]
     );
 

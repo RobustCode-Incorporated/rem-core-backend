@@ -2,6 +2,13 @@ import { Router } from 'express';
 import { registerCompanyAndUser, loginUser, getCompanyById } from '../controllers/auth.controller'; 
 import { requireAuth } from '../middlewares/auth.middleware'; 
 import { createFinanceHandoff } from '../controllers/finance.controller';
+import {
+  completeOAuthSignup,
+  exchangeLoginCode,
+  oauthCallback,
+  readSignupTicket,
+  startOAuth,
+} from '../controllers/oauth.controller';
 import { db } from '../config/db'; // Instance de connexion SQL brut
 
 const router = Router();
@@ -17,6 +24,21 @@ router.post('/register', registerCompanyAndUser);
  * @access  Public
  */
 router.post('/login', loginUser); 
+
+/**
+ * Connexion Google / Microsoft (OpenID Connect)
+ * @route   GET  /api/auth/oauth/:provider/start      (provider = google | microsoft)
+ * @route   GET  /api/auth/oauth/:provider/callback
+ * @route   POST /api/auth/oauth/exchange             code à usage unique → session
+ * @route   POST /api/auth/oauth/signup-ticket        lit le ticket d'inscription
+ * @route   POST /api/auth/oauth/complete-signup      ticket + entreprise → compte
+ * @access  Public
+ */
+router.get('/oauth/:provider/start', startOAuth);
+router.get('/oauth/:provider/callback', oauthCallback);
+router.post('/oauth/exchange', exchangeLoginCode);
+router.post('/oauth/signup-ticket', readSignupTicket);
+router.post('/oauth/complete-signup', completeOAuthSignup);
 
 /**
  * @route   GET /api/auth/companies/:id
