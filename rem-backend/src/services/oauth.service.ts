@@ -84,6 +84,9 @@ function decodeJwtPayload(jwt: string): Record<string, any> {
   return JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
 }
 
+// Tenant of personal Microsoft accounts (outlook.com, hotmail.com, live.com…).
+export const MSA_CONSUMER_TENANT = '9188040d-6c67-4c5b-b112-36a304b66dad';
+
 function checkIssuer(provider: OAuthProvider, claims: Record<string, any>): boolean {
   if (provider === 'google') {
     return claims.iss === 'https://accounts.google.com' || claims.iss === 'accounts.google.com';
@@ -113,10 +116,14 @@ export function profileFromIdToken(
     email = claims.email || null;
     emailVerified = claims.email_verified === true;
   } else {
-    // Microsoft's "email" claim is not proof of ownership (nOAuth). It counts as
-    // verified only with the optional claim xms_edov ("email domain owner verified").
+    // Microsoft's "email" claim is not proof of ownership (nOAuth). For work and
+    // school accounts it counts as verified only with the optional claim xms_edov
+    // ("email domain owner verified"), which Entra emits for Entra ID users only.
+    // Personal Microsoft accounts live in the consumer tenant, where the e-mail is
+    // the account's own sign-in alias, verified by Microsoft at creation.
     email = claims.email || claims.preferred_username || null;
-    emailVerified = Boolean(claims.email) && (claims.xms_edov === true || claims.xms_edov === '1' || claims.xms_edov === 1);
+    const edov = claims.xms_edov === true || claims.xms_edov === '1' || claims.xms_edov === 1;
+    emailVerified = Boolean(claims.email) && (edov || claims.tid === MSA_CONSUMER_TENANT);
   }
 
   const fullName: string = claims.name || '';

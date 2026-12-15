@@ -61,7 +61,7 @@ describe('profileFromIdToken', () => {
     expect(() => profileFromIdToken('google', idToken(googleClaims({ iss: 'https://evil' })), 'google-client', 'n-1')).toThrow(/émetteur/);
   });
 
-  it('Microsoft : l’e-mail n’est vérifié qu’avec xms_edov', () => {
+  it('Microsoft : e-mail vérifié avec xms_edov, ou compte personnel (tenant consumers)', () => {
     const base = {
       iss: 'https://login.microsoftonline.com/tid-1/v2.0',
       tid: 'tid-1',
@@ -74,6 +74,11 @@ describe('profileFromIdToken', () => {
     };
     expect(profileFromIdToken('microsoft', idToken(base), 'ms-client', 'n-1').emailVerified).toBe(false);
     expect(profileFromIdToken('microsoft', idToken({ ...base, xms_edov: true }), 'ms-client', 'n-1').emailVerified).toBe(true);
+    const msa = '9188040d-6c67-4c5b-b112-36a304b66dad';
+    const personal = { ...base, iss: `https://login.microsoftonline.com/${msa}/v2.0`, tid: msa, email: 'jl@outlook.com' };
+    expect(profileFromIdToken('microsoft', idToken(personal), 'ms-client', 'n-1').emailVerified).toBe(true);
+    const { email: _omit, ...noEmail } = personal;
+    expect(profileFromIdToken('microsoft', idToken({ ...noEmail, preferred_username: 'jl@outlook.com' }), 'ms-client', 'n-1').emailVerified).toBe(false);
     expect(() =>
       profileFromIdToken('microsoft', idToken({ ...base, iss: 'https://login.microsoftonline.com/other/v2.0' }), 'ms-client', 'n-1'),
     ).toThrow(/émetteur/);
