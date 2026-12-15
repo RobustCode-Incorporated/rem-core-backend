@@ -92,6 +92,48 @@ describe('GET /api/billing/flexpaie/reminders (Vercel Cron)', () => {
   });
 });
 
+describe('Rappels de renouvellement : marqués seulement après un envoi réel', () => {
+  const due = { id: 'c1', name: 'Acme', access_end: '2027-01-10T00:00:00.000Z', renewal_reminder_sent: null, days_left: 7 };
+  const mockDue = () =>
+    mockedQuery.mockImplementation(async (sql: any) => {
+      if (String(sql).includes('WITH ends')) return { rowCount: 1, rows: [due] } as any;
+      if (String(sql).includes('FROM users')) return { rowCount: 1, rows: [{ email: 'a@acme.cd', first_name: 'Ana' }] } as any;
+      return { rowCount: 1, rows: [] } as any;
+    });
+  const marked = () => mockedQuery.mock.calls.some(([sql]) => String(sql).includes('SET renewal_reminder_sent'));
+  afterEach(() => {
+    delete process.env.RESEND_API_KEY;
+    delete process.env.BILLING_FROM_EMAIL;
+  });
+
+  it('sans clé Resend : rien n’est marqué, le rappel sera retenté', async () => {
+    mockDue();
+    const res = await request(app).get('/api/billing/flexpaie/reminders').set('Authorization', `Bearer ${CRON}`);
+    expect(res.body).toEqual({ companiesReminded: 0 });
+    expect(marked()).toBe(false);
+  });
+
+  it('envoi refusé par Resend : rien n’est marqué', async () => {
+    process.env.RESEND_API_KEY = 're_test';
+    process.env.BILLING_FROM_EMAIL = 'REM <billing@robust-code.com>';
+    mockDue();
+    fetchSpy.mockResolvedValue({ ok: false, status: 500 } as any);
+    const res = await request(app).get('/api/billing/flexpaie/reminders').set('Authorization', `Bearer ${CRON}`);
+    expect(res.body).toEqual({ companiesReminded: 0 });
+    expect(marked()).toBe(false);
+  });
+
+  it('envoi accepté : le rappel est marqué une seule fois', async () => {
+    process.env.RESEND_API_KEY = 're_test';
+    process.env.BILLING_FROM_EMAIL = 'REM <billing@robust-code.com>';
+    mockDue();
+    fetchSpy.mockResolvedValue({ ok: true, status: 200 } as any);
+    const res = await request(app).get('/api/billing/flexpaie/reminders').set('Authorization', `Bearer ${CRON}`);
+    expect(res.body).toEqual({ companiesReminded: 1 });
+    expect(marked()).toBe(true);
+  });
+});
+
 describe('POST /api/webhooks/flexpaie avec waitUntil', () => {
   it('répond 200 et confie la vérification à waitUntil, qui applique le paiement', async () => {
     const pending = { reference: 'REF1', status: 'pending', order_number: 'ORD1', amount: '600.00', currency: 'USD', company_id: 'c1' };

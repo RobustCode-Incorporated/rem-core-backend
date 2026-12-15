@@ -378,9 +378,13 @@ async function runRenewalReminders(res: Response): Promise<void> {
         `SELECT email, first_name FROM users WHERE company_id = $1 AND role = 'ADMIN' AND is_active IS NOT FALSE`,
         [c.id],
       );
+      let delivered = false;
       for (const admin of admins.rows) {
-        await sendReminderEmail(admin.email, admin.first_name, c.name, Number(c.days_left));
+        if (await sendReminderEmail(admin.email, admin.first_name, c.name, Number(c.days_left))) delivered = true;
       }
+      // Mark the reminder only once an e-mail actually left, so a missing key or a
+      // refused send is retried on the next run instead of being silently skipped.
+      if (!delivered) continue;
       await db.query('UPDATE companies SET renewal_reminder_sent = $2 WHERE id = $1', [c.id, tag]);
       sent += 1;
     }
@@ -391,7 +395,7 @@ async function runRenewalReminders(res: Response): Promise<void> {
   }
 }
 
-async function sendReminderEmail(to: string, firstName: string | null, companyName: string, daysLeft: number) {
+async function sendReminderEmail(to: string, firstName: string | null, companyName: string, daysLeft: number): Promise<boolean> {
   const key = process.env.RESEND_API_KEY;
   const from = process.env.BILLING_FROM_EMAIL;
   const when = daysLeft === 0 ? "aujourd'hui" : `dans ${daysLeft} jours`;
@@ -404,12 +408,16 @@ async function sendReminderEmail(to: string, firstName: string | null, companyNa
     `L'équipe Robust Code`;
   if (!key || !from) {
     logger.warn({ to, daysLeft }, '[FLEXPAIE] Rappel non envoyé : RESEND_API_KEY ou BILLING_FROM_EMAIL manquant');
-    return;
+    return false;
   }
   const response = await fetch('https://api.resend.com/emails', {
     method: 'POST',
     headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ from, to, subject, text }),
   });
-  if (!response.ok) logger.error({ to, status: response.status }, '[FLEXPAIE] Envoi du rappel refusé');
+  if (!response.ok) {
+    logger.error({ to, status: response.status }, '[FLEXPAIE] Envoi du rappel refusé');
+    return false;
+  }
+  return true;
 }
