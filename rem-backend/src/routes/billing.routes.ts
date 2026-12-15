@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { requireAuth } from '../middlewares/auth.middleware';
 import {
   billingOverview,
+  cronRenewalReminders,
   flexpaieCheckout,
   flexpaiePaymentStatus,
   sendRenewalReminders,
@@ -14,7 +15,9 @@ router.get('/overview', requireAuth, billingOverview);
 router.post('/flexpaie/trial', requireAuth, startFlexpaieTrial);
 router.post('/flexpaie/checkout', requireAuth, flexpaieCheckout);
 router.get('/flexpaie/payments/:reference', requireAuth, flexpaiePaymentStatus);
-// Scheduler only (X-Cron-Secret), no user session.
+// Scheduler only, no user session: POST with X-Cron-Secret (any scheduler),
+// GET with Authorization: Bearer <CRON_SECRET> (Vercel Cron, see vercel.json).
 router.post('/flexpaie/reminders', sendRenewalReminders);
+router.get('/flexpaie/reminders', cronRenewalReminders);
 
 export const billingRouter = router;

@@ -51,4 +51,4 @@ Inscriptions d'applications → Nouvelle inscription.
 
 FlexPaie ne propose pas de prélèvement récurrent. Chaque paiement (1, 3, 6 ou 12 mois) prolonge `companies.paid_until`. Remises de prépaiement : 3 mois −5 %, 6 mois −10 %, 12 mois = 10 mois payés ; arrondi au dollar, ou par pas de 500 FC. Le Pro 12 mois (990 $) reste sous le plafond d'environ 1 000 $ par transaction mobile money. L'essai gratuit de 30 jours (Pro) ne demande aucun paiement ; à son terme, l'accès est suspendu jusqu'au premier paiement. L'état est recalculé à chaque connexion et à chaque lecture de la fiche entreprise.
 
-Rappels : appeler `POST /api/billing/flexpaie/reminders` (en-tête `X-Cron-Secret`) une fois par jour.
+Rappels : appeler `POST /api/billing/flexpaie/reminders` (en-tête `X-Cron-Secret`) une fois par jour. Sur Vercel, le cron de `vercel.json` appelle `GET` sur la même route avec `Authorization: Bearer <CRON_SECRET>` (voir `VERCEL-MIGRATION.md`).

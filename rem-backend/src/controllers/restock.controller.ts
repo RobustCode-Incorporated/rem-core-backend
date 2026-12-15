@@ -1,8 +1,8 @@
 import { Request, Response } from 'express';
 import { db } from '../config/db';
-import pino from 'pino';
+import { createLogger } from '../config/logger';
 
-const logger = pino({ transport: { target: 'pino-pretty' } });
+const logger = createLogger();
 
 /**
  * @desc    Génère une demande de réapprovisionnement (Facture de type RESTOCK)

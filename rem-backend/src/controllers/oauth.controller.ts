@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { createHash, randomBytes, timingSafeEqual } from 'crypto';
-import pino from 'pino';
+import { createLogger } from '../config/logger';
 import { db } from '../config/db';
 import { jwtSecret } from '../config/jwt';
 import { buildSession } from '../services/session.service';
@@ -14,7 +14,7 @@ import {
   providerConfig,
 } from '../services/oauth.service';
 
-const logger = pino({ transport: { target: 'pino-pretty' } });
+const logger = createLogger();
 
 // Flow:
 // 1. GET  /api/auth/oauth/:provider/start     → sets a nonce cookie, redirects to Google/Microsoft

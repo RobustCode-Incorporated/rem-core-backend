@@ -1,6 +1,6 @@
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors'; 
-import pino from 'pino';
+import { createLogger } from './config/logger';
 import { db } from './config/db';
 import { jwtSecret } from './config/jwt';
 
@@ -20,9 +20,9 @@ import { createCheckoutSession, handleStripeWebhook, deleteCompanyAccount } from
 // IMPORT MIDDLEWARE D'AUTHENTIFICATION HARMONISÉ
 import { requireAuth } from './middlewares/auth.middleware'; 
 
-const logger = pino({ transport: { target: 'pino-pretty' } });
+const logger = createLogger();
 const app = express();
-// Render sits behind a proxy: needed to know the request came over HTTPS (Secure cookie).
+// Render and Vercel sit behind a proxy: needed to know the request came over HTTPS (Secure cookie).
 app.set('trust proxy', 1);
 
 // Configuration CORS stricte pour la production REM
@@ -136,7 +136,14 @@ app.use((err: any, req: Request, res: Response, next: NextFunction) => {
   });
 });
 
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  logger.info(`Le REM Core tourne sur le port ${PORT} et écoute le Webhook Stripe.`);
-});
+// Render / local (`npm start` = node dist/app.js) : ce fichier est lancé directement, il écoute un port.
+// Vercel (et les tests) : le fichier est importé ; l'app exportée par défaut sert de fonction,
+// sans app.listen.
+if (require.main === module && !process.env.VERCEL) {
+  const PORT = process.env.PORT || 3000;
+  app.listen(PORT, () => {
+    logger.info(`Le REM Core tourne sur le port ${PORT} et écoute le Webhook Stripe.`);
+  });
+}
+
+export default app;
