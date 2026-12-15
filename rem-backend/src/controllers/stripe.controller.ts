@@ -24,9 +24,17 @@ export const createCheckoutSession = async (req: Request, res: Response): Promis
   const { planPriceId, skipTrial } = req.body;
 
   try {
-    const companyCheck = await db.query('SELECT plan_type FROM companies WHERE id = $1', [companyId]);
+    const companyCheck = await db.query(
+      `SELECT plan_type, billing_provider, paid_until > now() AS flexpaie_active FROM companies WHERE id = $1`,
+      [companyId],
+    );
     if (companyCheck.rows[0]?.plan_type === 'unlimited') {
       res.status(400).json({ error: "Vous bénéficiez déjà d'un accès illimité administrateur." });
+      return;
+    }
+    // A period already paid with FlexPaie: no second, recurring charge on top of it.
+    if (companyCheck.rows[0]?.billing_provider === 'flexpaie' && companyCheck.rows[0]?.flexpaie_active) {
+      res.status(409).json({ error: 'Votre abonnement FlexPaie est déjà actif. Renouvelez-le avec FlexPaie.' });
       return;
     }
 
