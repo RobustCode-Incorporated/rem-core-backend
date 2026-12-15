@@ -63,7 +63,7 @@ describe('POST /api/billing/flexpaie/checkout', () => {
     });
   });
 
-  it('mobile money : envoie type 1, le téléphone et le montant prix × mois', async () => {
+  it('mobile money : envoie type 1, le téléphone et le montant remisé (3 mois −5 %)', async () => {
     fetchSpy.mockResolvedValue(flexAnswer({ code: '0', message: 'ok', orderNumber: 'ORD1' }));
     const res = await request(app)
       .post('/api/billing/flexpaie/checkout')
@@ -71,7 +71,7 @@ describe('POST /api/billing/flexpaie/checkout', () => {
       .send({ plan: 'standard', months: 3, currency: 'USD', method: 'mobile', phone: '0812345678' });
 
     expect(res.status).toBe(201);
-    expect(res.body).toMatchObject({ method: 'mobile', amount: '600', currency: 'USD' });
+    expect(res.body).toMatchObject({ method: 'mobile', amount: '570', currency: 'USD' });
     const [url, init] = fetchSpy.mock.calls[0];
     expect(url).toBe('https://flex.example/api/rest/v1/paymentService');
     expect(init.headers.Authorization).toBe('Bearer tok-123');
@@ -79,7 +79,7 @@ describe('POST /api/billing/flexpaie/checkout', () => {
       merchant: 'ROBUST',
       type: '1',
       phone: '243812345678',
-      amount: '600',
+      amount: '570',
       currency: 'USD',
       callback_url: 'https://api.example/api/webhooks/flexpaie',
       reference: res.body.reference,
@@ -118,6 +118,21 @@ describe('POST /api/billing/flexpaie/checkout', () => {
     expect((await send(bearer(), { plan: 'pro', months: 1, currency: 'USD', method: 'mobile', phone: '+32470123456' })).status).toBe(400);
     expect((await send(bearer(), { plan: 'pro', months: 2, currency: 'USD', method: 'card' })).status).toBe(400);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('remises de prépaiement (grille 19 / 49 / 99 $)', () => {
+  const { periodAmount } = jest.requireActual('../src/services/flexpaie.service');
+  it('USD : 3 mois −5 %, 6 mois −10 %, 12 mois = 10 payés, arrondi au dollar', () => {
+    expect([1, 3, 6, 12].map((m) => periodAmount(19, m, 'USD'))).toEqual([19, 54, 103, 190]);
+    expect([1, 3, 6, 12].map((m) => periodAmount(49, m, 'USD'))).toEqual([49, 140, 265, 490]);
+    expect([1, 3, 6, 12].map((m) => periodAmount(99, m, 'USD'))).toEqual([99, 282, 535, 990]);
+  });
+  it('CDF : arrondi par pas de 500 FC', () => {
+    expect([1, 3, 6, 12].map((m) => periodAmount(45000, m, 'CDF'))).toEqual([45000, 128500, 243000, 450000]);
+  });
+  it('le Pro 12 mois reste sous 1 000 $ (une seule transaction mobile money)', () => {
+    expect(periodAmount(99, 12, 'USD')).toBeLessThan(1000);
   });
 });
 

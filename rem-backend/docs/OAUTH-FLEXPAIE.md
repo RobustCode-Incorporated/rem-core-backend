@@ -18,8 +18,8 @@
 | `FLEXPAIE_API_URL` | pour FlexPaie | URL de l'API transmise par FlexPaie à l'activation, sans `/` final |
 | `FLEXPAIE_MERCHANT` | pour FlexPaie | Code marchand |
 | `FLEXPAIE_TOKEN` | pour FlexPaie | Token marchand, **sans** le mot `Bearer` |
-| `FLEXPAIE_PRICES_USD` | pour FlexPaie | Prix mensuels : `entree:…,standard:…,pro:…` |
-| `FLEXPAIE_PRICES_CDF` | non | Même format, si la grille en francs congolais est proposée |
+| `FLEXPAIE_PRICES_USD` | pour FlexPaie | Prix mensuels, grille RDC retenue le 15/12/2026 : `entree:19,standard:49,pro:99` |
+| `FLEXPAIE_PRICES_CDF` | oui | `entree:45000,standard:110000,pro:225000` (≈ 2 270 FC le dollar, à revoir chaque trimestre) |
 | `FLEXPAIE_CALLBACK_TOKEN` | recommandé | Token statique que FlexPaie enverra dans ses callbacks (`Authorization: Bearer …`) |
 | `CRON_SECRET` | pour les rappels | Au moins 16 caractères ; en-tête `X-Cron-Secret` |
 | `RESEND_API_KEY`, `BILLING_FROM_EMAIL` | pour les rappels | Envoi des e-mails J-7 / J-3 / J-0 |
@@ -44,10 +44,11 @@ Inscriptions d'applications → Nouvelle inscription.
 
 - URL de callback à communiquer : `https://rem-core-backend.onrender.com/api/webhooks/flexpaie`
 - Mécanisme de sécurité à convenir avec FlexPaie : token statique (`FLEXPAIE_CALLBACK_TOKEN`), éventuellement combiné au filtrage IP.
+- URL de l'API : `https://backend.flexpay.cd` (celle de l'intégration Hag & Ink). Depuis la Belgique, le port 443 ne répond pas : filtrage IP ou par pays probable, à faire confirmer par FlexPaie.
 - Le callback ne sert que de signal : un paiement n'est appliqué qu'après l'appel `check/{orderNumber}` de REM, avec un montant et une devise identiques à la demande.
 
 ## Fonctionnement des abonnements FlexPaie
 
-FlexPaie ne propose pas de prélèvement récurrent. Chaque paiement (1, 3, 6 ou 12 mois) prolonge `companies.paid_until`. L'essai gratuit de 30 jours (Pro) ne demande aucun paiement ; à son terme, l'accès est suspendu jusqu'au premier paiement. L'état est recalculé à chaque connexion et à chaque lecture de la fiche entreprise.
+FlexPaie ne propose pas de prélèvement récurrent. Chaque paiement (1, 3, 6 ou 12 mois) prolonge `companies.paid_until`. Remises de prépaiement : 3 mois −5 %, 6 mois −10 %, 12 mois = 10 mois payés ; arrondi au dollar, ou par pas de 500 FC. Le Pro 12 mois (990 $) reste sous le plafond d'environ 1 000 $ par transaction mobile money. L'essai gratuit de 30 jours (Pro) ne demande aucun paiement ; à son terme, l'accès est suspendu jusqu'au premier paiement. L'état est recalculé à chaque connexion et à chaque lecture de la fiche entreprise.
 
 Rappels : appeler `POST /api/billing/flexpaie/reminders` (en-tête `X-Cron-Secret`) une fois par jour.

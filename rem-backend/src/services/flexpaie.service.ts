@@ -45,6 +45,30 @@ export function flexpaiePrices(): Partial<Record<FlexCurrency, Record<Plan, numb
 
 export const ALLOWED_MONTHS = [1, 3, 6, 12];
 
+// Prepayment discounts (no automatic renewal with FlexPaie, so paying ahead is
+// rewarded): 3 months −5 %, 6 months −10 %, 12 months = 10 months paid.
+export const MONTH_FACTORS: Record<number, number> = { 1: 1, 3: 0.95, 6: 0.9, 12: 10 / 12 };
+
+// Amount charged for a plan over a period, rounded the way it is shown:
+// whole dollars in USD, 500 FC steps in CDF.
+export function periodAmount(monthly: number, months: number, currency: FlexCurrency): number {
+  const raw = monthly * months * (MONTH_FACTORS[months] ?? 1);
+  return currency === 'CDF' ? Math.round(raw / 500) * 500 : Math.round(raw);
+}
+
+// Every total the billing page can show, computed here so page and charge agree.
+export function periodTotals(prices: Partial<Record<FlexCurrency, Record<Plan, number>>>) {
+  const out: Record<string, Record<string, Record<number, number>>> = {};
+  for (const [currency, table] of Object.entries(prices)) {
+    out[currency] = {};
+    for (const [plan, monthly] of Object.entries(table as Record<string, number>)) {
+      out[currency][plan] = {};
+      for (const m of ALLOWED_MONTHS) out[currency][plan][m] = periodAmount(monthly, m, currency as FlexCurrency);
+    }
+  }
+  return out;
+}
+
 // Congolese number in the international form FlexPaie wants: 243 + 9 digits, no "+".
 export function normalizeCongoPhone(input: unknown): string | null {
   let digits = String(input || '').replace(/[^\d]/g, '');

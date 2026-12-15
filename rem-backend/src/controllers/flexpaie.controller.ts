@@ -8,8 +8,11 @@ import {
   checkTransaction,
   flexpaieConfig,
   flexpaiePrices,
+  MONTH_FACTORS,
   formatAmount,
   normalizeCongoPhone,
+  periodAmount,
+  periodTotals,
   requestPayment,
 } from '../services/flexpaie.service';
 import { normalizePlan, refreshFlexpaieAccess } from '../services/subscription.service';
@@ -70,6 +73,8 @@ export const billingOverview = async (req: Request, res: Response): Promise<void
       flexpaie: {
         enabled: Boolean(flexpaieConfig()) && Object.keys(prices).length > 0,
         prices,
+        totals: periodTotals(prices),
+        monthFactors: MONTH_FACTORS,
         months: ALLOWED_MONTHS,
         trialDays: TRIAL_DAYS,
         trialEligible: await trialEligible(companyId),
@@ -169,7 +174,7 @@ export const flexpaieCheckout = async (req: Request, res: Response): Promise<voi
       return;
     }
 
-    const amount = formatAmount(table[plan] * months, currency);
+    const amount = formatAmount(periodAmount(table[plan], months, currency), currency);
     const reference = newReference();
     await db.query(
       `INSERT INTO subscription_payments (company_id, reference, plan, months, amount, currency, method, phone, created_by)
