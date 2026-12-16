@@ -1,9 +1,9 @@
 import { Request, Response } from 'express';
 import Stripe from 'stripe';
 import { db } from '../config/db';
-import pino from 'pino';
+import { createLogger } from '../config/logger';
 
-const logger = pino({ transport: { target: 'pino-pretty' } });
+const logger = createLogger();
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!, {
   apiVersion: '2026-05-27.dahlia' as any,

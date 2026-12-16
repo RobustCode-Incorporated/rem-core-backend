@@ -1,8 +1,8 @@
 import { Request, Response } from 'express';
 import { db } from '../config/db';
-import pino from 'pino';
+import { createLogger } from '../config/logger';
 
-const logger = pino({ transport: { target: 'pino-pretty' } });
+const logger = createLogger();
 
 /**
  * Logique de décrémentation intelligente (Hub-and-Spoke)

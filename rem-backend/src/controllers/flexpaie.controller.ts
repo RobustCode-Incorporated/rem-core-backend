@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { randomBytes, timingSafeEqual } from 'crypto';
-import pino from 'pino';
+import { waitUntil } from '@vercel/functions';
+import { createLogger } from '../config/logger';
 import { db } from '../config/db';
 import {
   ALLOWED_MONTHS,
@@ -18,7 +19,7 @@ import {
 import { normalizePlan, refreshFlexpaieAccess } from '../services/subscription.service';
 import { apiPublicUrl } from '../services/oauth.service';
 
-const logger = pino({ transport: { target: 'pino-pretty' } });
+const logger = createLogger();
 const TRIAL_DAYS = 30;
 const frontendUrl = () => (process.env.FRONTEND_URL || 'https://erp.robust-code.com').replace(/\/$/, '');
 
@@ -311,20 +312,52 @@ export const flexpaieWebhook = async (req: Request, res: Response): Promise<void
   const reference = typeof req.body?.reference === 'string' ? req.body.reference : '';
   res.status(200).json({ received: true });
   if (!reference) return;
-  verifyAndSettle(reference)
-    .then((status) => logger.info({ reference, status }, '[FLEXPAIE] Callback traité'))
-    .catch((error) => logger.error(error, '[FLEXPAIE] Callback : vérification impossible'));
+  // The check runs after the 200. On Vercel a function can be frozen once the
+  // response is sent: waitUntil keeps it alive until the check is done
+  // (outside Vercel it does nothing and the promise simply runs on).
+  waitUntil(
+    verifyAndSettle(reference)
+      .then((status) => logger.info({ reference, status }, '[FLEXPAIE] Callback traité'))
+      .catch((error) => logger.error(error, '[FLEXPAIE] Callback : vérification impossible')),
+  );
 };
+
+// The scheduler's secret, as sent by the request: header X-Cron-Secret (POST,
+// external schedulers) or Authorization: Bearer <CRON_SECRET> (GET, Vercel Cron).
+function cronAuthorized(given: string): boolean {
+  const secret = process.env.CRON_SECRET;
+  if (!secret || secret.length < 16 || !given) return false;
+  const a = Buffer.from(given);
+  const b = Buffer.from(secret);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function bearerToken(req: Request): string {
+  const match = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization || ''));
+  return match ? match[1].trim() : '';
+}
 
 // POST /api/billing/flexpaie/reminders — run once a day by a scheduler, with the
 // header X-Cron-Secret. Reminds admins 7 days, 3 days and on the day access ends.
 export const sendRenewalReminders = async (req: Request, res: Response): Promise<void> => {
-  const secret = process.env.CRON_SECRET;
-  const given = String(req.headers['x-cron-secret'] || '');
-  if (!secret || secret.length < 16 || given.length !== secret.length || !timingSafeEqual(Buffer.from(given), Buffer.from(secret))) {
+  if (!cronAuthorized(String(req.headers['x-cron-secret'] || ''))) {
     res.status(401).json({ error: 'unauthorized' });
     return;
   }
+  await runRenewalReminders(res);
+};
+
+// GET /api/billing/flexpaie/reminders — the same job for Vercel Cron, which sends
+// a GET with Authorization: Bearer <CRON_SECRET>.
+export const cronRenewalReminders = async (req: Request, res: Response): Promise<void> => {
+  if (!cronAuthorized(bearerToken(req))) {
+    res.status(401).json({ error: 'unauthorized' });
+    return;
+  }
+  await runRenewalReminders(res);
+};
+
+async function runRenewalReminders(res: Response): Promise<void> {
   try {
     const due = await db.query(
       `WITH ends AS (
@@ -345,9 +378,13 @@ export const sendRenewalReminders = async (req: Request, res: Response): Promise
         `SELECT email, first_name FROM users WHERE company_id = $1 AND role = 'ADMIN' AND is_active IS NOT FALSE`,
         [c.id],
       );
+      let delivered = false;
       for (const admin of admins.rows) {
-        await sendReminderEmail(admin.email, admin.first_name, c.name, Number(c.days_left));
+        if (await sendReminderEmail(admin.email, admin.first_name, c.name, Number(c.days_left))) delivered = true;
       }
+      // Mark the reminder only once an e-mail actually left, so a missing key or a
+      // refused send is retried on the next run instead of being silently skipped.
+      if (!delivered) continue;
       await db.query('UPDATE companies SET renewal_reminder_sent = $2 WHERE id = $1', [c.id, tag]);
       sent += 1;
     }
@@ -356,9 +393,9 @@ export const sendRenewalReminders = async (req: Request, res: Response): Promise
     logger.error(error, '[FLEXPAIE] Rappels impossibles');
     res.status(500).json({ error: 'Erreur serveur.' });
   }
-};
+}
 
-async function sendReminderEmail(to: string, firstName: string | null, companyName: string, daysLeft: number) {
+async function sendReminderEmail(to: string, firstName: string | null, companyName: string, daysLeft: number): Promise<boolean> {
   const key = process.env.RESEND_API_KEY;
   const from = process.env.BILLING_FROM_EMAIL;
   const when = daysLeft === 0 ? "aujourd'hui" : `dans ${daysLeft} jours`;
@@ -371,12 +408,16 @@ async function sendReminderEmail(to: string, firstName: string | null, companyNa
     `L'équipe Robust Code`;
   if (!key || !from) {
     logger.warn({ to, daysLeft }, '[FLEXPAIE] Rappel non envoyé : RESEND_API_KEY ou BILLING_FROM_EMAIL manquant');
-    return;
+    return false;
   }
   const response = await fetch('https://api.resend.com/emails', {
     method: 'POST',
     headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ from, to, subject, text }),
   });
-  if (!response.ok) logger.error({ to, status: response.status }, '[FLEXPAIE] Envoi du rappel refusé');
+  if (!response.ok) {
+    logger.error({ to, status: response.status }, '[FLEXPAIE] Envoi du rappel refusé');
+    return false;
+  }
+  return true;
 }

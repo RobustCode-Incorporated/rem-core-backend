@@ -1,18 +1,34 @@
 import { Pool } from 'pg';
 import dotenv from 'dotenv';
-import pino from 'pino';
+import { attachDatabasePool } from '@vercel/functions';
+import { createLogger } from './logger';
 
 dotenv.config();
 
-const logger = pino({ transport: { target: 'pino-pretty' } });
+const logger = createLogger();
+
+const onVercel = Boolean(process.env.VERCEL);
+const envInt = (name: string, fallback: number) => {
+  const n = Number(process.env[name]);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+};
 
 // Initialisation du pool de connexion vers Neon.tech
+// Sur Vercel, chaque instance de fonction a son propre pool : peu de connexions,
+// libérées vite, et de préférence la chaîne Neon « -pooler » (PgBouncer).
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: {
     rejectUnauthorized: true, // Requis pour les connexions sécurisées Neon
   },
+  max: envInt('PG_POOL_MAX', onVercel ? 3 : 10),
+  idleTimeoutMillis: envInt('PG_IDLE_TIMEOUT_MS', onVercel ? 5_000 : 10_000),
+  connectionTimeoutMillis: envInt('PG_CONNECT_TIMEOUT_MS', onVercel ? 10_000 : 0), // 0 = défaut pg (Render inchangé)
 });
+
+// Fluid compute : garde l'instance en vie le temps de fermer les connexions
+// inactives avant sa suspension (sans effet hors Vercel).
+if (onVercel) attachDatabasePool(pool);
 
 pool.on('connect', () => {
   logger.info('[DATABASE] Nouvelle connexion établie avec Neon PostgreSQL');

@@ -2,12 +2,12 @@ import { Request, Response } from 'express';
 import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import { db } from '../config/db';
-import pino from 'pino';
+import { createLogger } from '../config/logger';
 import { jwtSecret } from '../config/jwt';
 import { buildSession } from '../services/session.service';
 import { refreshFlexpaieAccess } from '../services/subscription.service';
 
-const logger = pino({ transport: { target: 'pino-pretty' } });
+const logger = createLogger();
 const SALT_ROUNDS = 12;
 
 // --- LOGIQUE INITIALE : ENREGISTREMENT ADMIN ---
