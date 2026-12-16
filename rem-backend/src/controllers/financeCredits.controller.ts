@@ -1,0 +1,218 @@
+import { Request, Response, NextFunction } from 'express';
+import { createHash, timingSafeEqual } from 'crypto';
+import { createLogger } from '../config/logger';
+import { db } from '../config/db';
+import { FlexCurrency, flexpaieConfig, formatAmount } from '../services/flexpaie.service';
+import {
+  CREDIT_VALIDITY_MONTHS,
+  FINANCE_CREDIT_PACKS,
+  WELCOME_CREDITS,
+  consume,
+  financeCreditLinks,
+  findPack,
+  getStatus,
+  history,
+  isDrcCompany,
+  packPrice,
+  refund,
+} from '../services/financeCredits.service';
+import { PHONE_ERROR, paymentMethodFrom, startFlexpaiePayment } from './flexpaie.controller';
+
+const logger = createLogger();
+const MIN_METER_SECRET_LENGTH = 32;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ACTION = /^[a-z0-9._-]{1,40}$/;
+
+function session(req: Request) {
+  return (req as any).user as { id: string; companyId: string; role: string };
+}
+
+// ---------------------------------------------------------------------------
+// Internal API for REM Finance (server to server)
+// Authorization: Bearer <FINANCE_METER_SECRET>. Without a secret of at least 32
+// characters every internal route answers 503.
+
+const digest = (value: string) => createHash('sha256').update(value).digest();
+
+export const requireFinanceMeterSecret = (req: Request, res: Response, next: NextFunction): void => {
+  const secret = process.env.FINANCE_METER_SECRET || '';
+  if (secret.length < MIN_METER_SECRET_LENGTH) {
+    res.status(503).json({ error: 'FINANCE_METER_DISABLED' });
+    return;
+  }
+  const match = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization || ''));
+  const given = match ? match[1].trim() : '';
+  // Hashes have the same length: the comparison time says nothing about the secret.
+  if (!given || !timingSafeEqual(digest(given), digest(secret))) {
+    res.status(401).json({ error: 'UNAUTHORIZED' });
+    return;
+  }
+  next();
+};
+
+const validKey = (value: unknown): value is string =>
+  typeof value === 'string' && value.length >= 8 && value.length <= 100;
+
+// GET /api/internal/finance-credits/:erpCompanyId
+export const internalCreditStatus = async (req: Request, res: Response): Promise<void> => {
+  const { erpCompanyId } = req.params;
+  if (!UUID.test(erpCompanyId)) {
+    res.status(404).json({ error: 'UNKNOWN_COMPANY' });
+    return;
+  }
+  try {
+    const status = await getStatus(erpCompanyId);
+    if (!status) {
+      res.status(404).json({ error: 'UNKNOWN_COMPANY' });
+      return;
+    }
+    res.json({ metered: status.metered, balance: status.balance, expiresAt: status.expiresAt, ...financeCreditLinks() });
+  } catch (error) {
+    logger.error(error, '[FINANCE-CREDITS] Lecture du solde impossible');
+    res.status(500).json({ error: 'INTERNAL_ERROR' });
+  }
+};
+
+// POST /api/internal/finance-credits/consume { erpCompanyId, units, action, idempotencyKey }
+export const internalConsume = async (req: Request, res: Response): Promise<void> => {
+  const { erpCompanyId, units, action, idempotencyKey } = req.body || {};
+  if (
+    typeof erpCompanyId !== 'string' || !UUID.test(erpCompanyId) ||
+    !Number.isInteger(units) || units < 1 || units > 100 ||
+    typeof action !== 'string' || !ACTION.test(action) ||
+    !validKey(idempotencyKey)
+  ) {
+    res.status(400).json({ ok: false, error: 'INVALID_REQUEST' });
+    return;
+  }
+  try {
+    const result = await consume(erpCompanyId, units, action, idempotencyKey);
+    if (!('error' in result)) {
+      res.json({ ok: true, charged: result.charged, balance: result.balance, metered: result.metered });
+      return;
+    }
+    if (result.error === 'UNKNOWN_COMPANY') {
+      res.status(404).json({ error: 'UNKNOWN_COMPANY' });
+      return;
+    }
+    if (result.error === 'IDEMPOTENCY_KEY_CONFLICT') {
+      res.status(400).json({ ok: false, error: 'IDEMPOTENCY_KEY_CONFLICT' });
+      return;
+    }
+    const balance = 'balance' in result ? result.balance : 0;
+    res.status(402).json({ ok: false, error: 'FINANCE_CREDITS_EXHAUSTED', balance, ...financeCreditLinks() });
+  } catch (error) {
+    logger.error(error, '[FINANCE-CREDITS] Débit impossible');
+    res.status(500).json({ ok: false, error: 'INTERNAL_ERROR' });
+  }
+};
+
+// POST /api/internal/finance-credits/refund { erpCompanyId, idempotencyKey }
+export const internalRefund = async (req: Request, res: Response): Promise<void> => {
+  const { erpCompanyId, idempotencyKey } = req.body || {};
+  if (typeof erpCompanyId !== 'string' || !UUID.test(erpCompanyId) || !validKey(idempotencyKey)) {
+    res.status(400).json({ ok: false, error: 'INVALID_REQUEST' });
+    return;
+  }
+  try {
+    const result = await refund(erpCompanyId, idempotencyKey);
+    if ('error' in result) {
+      res.status(404).json({ error: 'UNKNOWN_COMPANY' });
+      return;
+    }
+    res.json({ ok: true, refunded: result.refunded, balance: result.balance });
+  } catch (error) {
+    logger.error(error, '[FINANCE-CREDITS] Remboursement impossible');
+    res.status(500).json({ ok: false, error: 'INTERNAL_ERROR' });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Billing page (user session)
+
+// GET /api/billing/finance-credits — balance, packs and the last 20 movements.
+export const financeCreditsOverview = async (req: Request, res: Response): Promise<void> => {
+  const { companyId, role } = session(req);
+  try {
+    const status = await getStatus(companyId);
+    if (!status) {
+      res.status(404).json({ error: 'Entreprise introuvable.' });
+      return;
+    }
+    res.json({
+      metered: status.metered,
+      balance: status.balance,
+      expiresAt: status.expiresAt,
+      currency: status.currency,
+      welcomeCredits: WELCOME_CREDITS,
+      validityMonths: CREDIT_VALIDITY_MONTHS,
+      packs: FINANCE_CREDIT_PACKS,
+      canPurchase: role === 'ADMIN',
+      paymentEnabled: Boolean(flexpaieConfig()),
+      history: status.metered ? await history(companyId, 20) : [],
+    });
+  } catch (error) {
+    logger.error(error, '[FINANCE-CREDITS] Aperçu impossible');
+    res.status(500).json({ error: 'Erreur serveur.' });
+  }
+};
+
+// POST /api/billing/finance-credits/checkout { pack, currency, method, phone? }
+export const financeCreditsCheckout = async (req: Request, res: Response): Promise<void> => {
+  const { companyId, role, id: userId } = session(req);
+  if (role !== 'ADMIN') {
+    res.status(403).json({ error: "Seul l'administrateur peut acheter des jetons REM Finance." });
+    return;
+  }
+  const config = flexpaieConfig();
+  if (!config) {
+    res.status(503).json({ error: "Le paiement FlexPaie n'est pas encore activé." });
+    return;
+  }
+
+  const pack = findPack(req.body?.pack);
+  const currency = String(req.body?.currency || 'USD').toUpperCase() as FlexCurrency;
+  const { method, phone, phoneInvalid } = paymentMethodFrom(req.body);
+  if (!pack || !method || (currency !== 'USD' && currency !== 'CDF')) {
+    res.status(400).json({ error: 'Pack, devise ou moyen de paiement invalide.' });
+    return;
+  }
+  if (phoneInvalid) {
+    res.status(400).json({ error: PHONE_ERROR });
+    return;
+  }
+
+  try {
+    const company = await db.query('SELECT country, currency FROM companies WHERE id = $1', [companyId]);
+    const c = company.rows[0];
+    if (!c) {
+      res.status(404).json({ error: 'Entreprise introuvable.' });
+      return;
+    }
+    if (!isDrcCompany(c)) {
+      res.status(400).json({
+        error:
+          "Les jetons REM Finance ne concernent que les entreprises établies en RDC. Pour votre entreprise, REM Finance est inclus : il n'y a rien à acheter.",
+      });
+      return;
+    }
+
+    const started = await startFlexpaiePayment(config, {
+      companyId,
+      userId,
+      plan: pack.id,
+      months: null,
+      amount: formatAmount(packPrice(pack, currency), currency),
+      currency,
+      method,
+      phone,
+      returnPath: '/billing?tab=finance&',
+      product: 'finance_credits',
+      credits: pack.credits,
+    });
+    res.status(started.status).json(started.body);
+  } catch (error) {
+    logger.error(error, '[FINANCE-CREDITS] Demande de paiement impossible');
+    res.status(502).json({ error: 'FlexPaie est injoignable pour le moment. Réessayez dans un instant.' });
+  }
+};
