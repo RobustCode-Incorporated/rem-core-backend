@@ -12,6 +12,7 @@ import { resellerRouter } from './routes/reseller.routes';
 import analyticsRoutes from './routes/analytics.routes';
 import { routeRouter } from './routes/route.routes';
 import { billingRouter } from './routes/billing.routes';
+import { internalFinanceCreditsRouter } from './routes/internalFinanceCredits.routes';
 import { flexpaieWebhook } from './controllers/flexpaie.controller';
 
 // Import des contrôleurs Stripe
@@ -51,6 +52,9 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   logger.info({ method: req.method, url: req.url }, 'Requête HTTP entrante');
   next();
 });
+
+// API interne REM Finance → ERP (serveur à serveur, secret FINANCE_METER_SECRET, sans session ni CORS utile).
+app.use('/api/internal/finance-credits', internalFinanceCreditsRouter);
 
 // Aiguillage des modules applicatifs
 app.use('/api/sales', salesRouter); 

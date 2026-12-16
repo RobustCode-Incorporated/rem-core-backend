@@ -6,6 +6,7 @@ import { db } from '../config/db';
 import {
   ALLOWED_MONTHS,
   FlexCurrency,
+  FlexpaieConfig,
   checkTransaction,
   flexpaieConfig,
   flexpaiePrices,
@@ -18,6 +19,7 @@ import {
 } from '../services/flexpaie.service';
 import { normalizePlan, refreshFlexpaieAccess } from '../services/subscription.service';
 import { apiPublicUrl } from '../services/oauth.service';
+import { creditPurchase } from '../services/financeCredits.service';
 
 const logger = createLogger();
 const TRIAL_DAYS = 30;
@@ -126,6 +128,15 @@ export const startFlexpaieTrial = async (req: Request, res: Response): Promise<v
   }
 };
 
+export const PHONE_ERROR = 'Numéro mobile money invalide (format 243 suivi de 9 chiffres).';
+
+// Payment method and mobile money number of a checkout body.
+export function paymentMethodFrom(body: any): { method: 'mobile' | 'card' | null; phone: string | null; phoneInvalid: boolean } {
+  const method = body?.method === 'card' ? 'card' : body?.method === 'mobile' ? 'mobile' : null;
+  const phone = method === 'mobile' ? normalizeCongoPhone(body?.phone) : null;
+  return { method, phone, phoneInvalid: method === 'mobile' && !phone };
+}
+
 // POST /api/billing/flexpaie/checkout  { plan, months, currency, method, phone? }
 export const flexpaieCheckout = async (req: Request, res: Response): Promise<void> => {
   const { companyId, role, id: userId } = session(req);
@@ -143,16 +154,15 @@ export const flexpaieCheckout = async (req: Request, res: Response): Promise<voi
   const plan = normalizePlan(req.body?.plan);
   const months = Number(req.body?.months || 1);
   const currency = String(req.body?.currency || 'USD').toUpperCase() as FlexCurrency;
-  const method = req.body?.method === 'card' ? 'card' : req.body?.method === 'mobile' ? 'mobile' : null;
+  const { method, phone, phoneInvalid } = paymentMethodFrom(req.body);
   const table = prices[currency];
 
   if (!plan || !method || !ALLOWED_MONTHS.includes(months) || !table) {
     res.status(400).json({ error: 'Plan, durée, devise ou moyen de paiement invalide.' });
     return;
   }
-  const phone = method === 'mobile' ? normalizeCongoPhone(req.body?.phone) : null;
-  if (method === 'mobile' && !phone) {
-    res.status(400).json({ error: 'Numéro mobile money invalide (format 243 suivi de 9 chiffres).' });
+  if (phoneInvalid) {
+    res.status(400).json({ error: PHONE_ERROR });
     return;
   }
 
@@ -176,41 +186,96 @@ export const flexpaieCheckout = async (req: Request, res: Response): Promise<voi
     }
 
     const amount = formatAmount(periodAmount(table[plan], months, currency), currency);
-    const reference = newReference();
-    await db.query(
-      `INSERT INTO subscription_payments (company_id, reference, plan, months, amount, currency, method, phone, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-      [companyId, reference, plan, months, amount, currency, method, phone, userId],
-    );
-
-    const back = (outcome: string) => `${frontendUrl()}/billing?flexpaie=${outcome}&ref=${reference}`;
-    const answer = await requestPayment(config, {
-      method,
-      reference,
+    const started = await startFlexpaiePayment(config, {
+      companyId,
+      userId,
+      plan,
+      months,
       amount,
       currency,
-      phone: phone || undefined,
-      callbackUrl: `${apiPublicUrl()}/api/webhooks/flexpaie`,
-      approveUrl: back('approved'),
-      cancelUrl: back('cancelled'),
-      declineUrl: back('declined'),
+      method,
+      phone,
+      returnPath: '/billing?',
     });
-
-    if (answer.code !== '0' || !answer.orderNumber) {
-      await db.query(`UPDATE subscription_payments SET status = 'failed', settled_at = now() WHERE reference = $1`, [reference]);
-      logger.warn({ reference, message: answer.message }, '[FLEXPAIE] Requête refusée');
-      res.status(502).json({ error: answer.message || 'FlexPaie a refusé la demande de paiement.' });
-      return;
-    }
-    await db.query('UPDATE subscription_payments SET order_number = $2 WHERE reference = $1', [reference, answer.orderNumber]);
-    logger.info({ companyId, reference, method, amount, currency }, '[FLEXPAIE] Paiement demandé');
-
-    res.status(201).json({ reference, method, amount, currency, url: method === 'card' ? answer.url : undefined });
+    res.status(started.status).json(started.body);
   } catch (error) {
     logger.error(error, '[FLEXPAIE] Demande de paiement impossible');
     res.status(502).json({ error: 'FlexPaie est injoignable pour le moment. Réessayez dans un instant.' });
   }
 };
+
+export interface StartPayment {
+  companyId: string;
+  userId: string;
+  plan: string; // subscription plan, or credit pack id
+  months: number | null; // null for a credit pack
+  amount: string; // already formatted for FlexPaie
+  currency: FlexCurrency;
+  method: 'mobile' | 'card';
+  phone: string | null;
+  // Start of the card return URL, before "flexpaie=…&ref=…": '/billing?' or '/billing?tab=finance&'.
+  returnPath: string;
+  product?: 'subscription' | 'finance_credits';
+  credits?: number;
+}
+
+// Records the payment attempt and asks FlexPaie for it (mobile push or card page).
+// Shared by the subscription checkout and the REM Finance credit checkout.
+// Throws when FlexPaie cannot be reached; the caller answers 502.
+export async function startFlexpaiePayment(
+  config: FlexpaieConfig,
+  p: StartPayment,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const reference = newReference();
+  if (p.product === 'finance_credits') {
+    await db.query(
+      `INSERT INTO subscription_payments
+         (company_id, reference, plan, months, amount, currency, method, phone, created_by, product, credits)
+       VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, 'finance_credits', $9)`,
+      [p.companyId, reference, p.plan, p.amount, p.currency, p.method, p.phone, p.userId, p.credits],
+    );
+  } else {
+    await db.query(
+      `INSERT INTO subscription_payments (company_id, reference, plan, months, amount, currency, method, phone, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [p.companyId, reference, p.plan, p.months, p.amount, p.currency, p.method, p.phone, p.userId],
+    );
+  }
+
+  const back = (outcome: string) => `${frontendUrl()}${p.returnPath}flexpaie=${outcome}&ref=${reference}`;
+  const answer = await requestPayment(config, {
+    method: p.method,
+    reference,
+    amount: p.amount,
+    currency: p.currency,
+    phone: p.phone || undefined,
+    callbackUrl: `${apiPublicUrl()}/api/webhooks/flexpaie`,
+    approveUrl: back('approved'),
+    cancelUrl: back('cancelled'),
+    declineUrl: back('declined'),
+  });
+
+  if (answer.code !== '0' || !answer.orderNumber) {
+    await db.query(`UPDATE subscription_payments SET status = 'failed', settled_at = now() WHERE reference = $1`, [reference]);
+    logger.warn({ reference, message: answer.message }, '[FLEXPAIE] Requête refusée');
+    return { status: 502, body: { error: answer.message || 'FlexPaie a refusé la demande de paiement.' } };
+  }
+  await db.query('UPDATE subscription_payments SET order_number = $2 WHERE reference = $1', [reference, answer.orderNumber]);
+  logger.info(
+    { companyId: p.companyId, reference, method: p.method, amount: p.amount, currency: p.currency, product: p.product || 'subscription' },
+    '[FLEXPAIE] Paiement demandé',
+  );
+  return {
+    status: 201,
+    body: {
+      reference,
+      method: p.method,
+      amount: p.amount,
+      currency: p.currency,
+      url: p.method === 'card' ? answer.url : undefined,
+    },
+  };
+}
 
 // Asks FlexPaie for the real state of a payment and applies it once.
 // Returns the payment's status after the check.
@@ -247,7 +312,14 @@ export async function verifyAndSettle(reference: string): Promise<string> {
         RETURNING company_id, plan, months`,
       [reference, status, tx.channel || null, tx.amountCustomer ?? null],
     );
-    if (moved.rowCount && status === 'paid') {
+    if (moved.rowCount && status === 'paid' && payment.product === 'finance_credits') {
+      // REM Finance credit pack: credits only, the subscription (paid_until, plan) is not touched.
+      const { company_id } = moved.rows[0];
+      const credits = Number(payment.credits);
+      if (!Number.isInteger(credits) || credits <= 0) throw new Error(`Paiement ${reference} sans nombre de jetons`);
+      await creditPurchase(client, company_id, reference, credits, String(payment.plan));
+      logger.info({ reference, company_id, credits }, '[FLEXPAIE] Paiement confirmé, jetons REM Finance crédités');
+    } else if (moved.rowCount && status === 'paid') {
       const { company_id, plan, months } = moved.rows[0];
       // Months are added after whatever access is already paid or still on trial.
       await client.query(
