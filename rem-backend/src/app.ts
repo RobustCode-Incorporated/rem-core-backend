@@ -12,6 +12,7 @@ import { resellerRouter } from './routes/reseller.routes';
 import analyticsRoutes from './routes/analytics.routes';
 import { routeRouter } from './routes/route.routes';
 import { billingRouter } from './routes/billing.routes';
+import { companySuggestionsRouter } from './routes/company-suggestions.routes';
 import { flexpaieWebhook } from './controllers/flexpaie.controller';
 
 // Import des contrôleurs Stripe
@@ -58,6 +59,7 @@ app.use('/api/auth', authRouter);
 app.use('/api/resellers', resellerRouter);
 app.use('/api/analytics', analyticsRoutes);
 app.use('/api/route', routeRouter);
+app.use('/api/company-suggestions', companySuggestionsRouter); // Suggestions de noms (BCE/KBO, RDC) à l'inscription, public
 app.use('/api/billing', billingRouter); // Abonnements FlexPaie (RDC : mobile money + carte)
 // Callback FlexPaie : public, le paiement n'est appliqué qu'après vérification auprès de FlexPaie.
 app.post('/api/webhooks/flexpaie', flexpaieWebhook); // Proxy OSRM pour les itinéraires logistiques (globe gods-eye-view)
