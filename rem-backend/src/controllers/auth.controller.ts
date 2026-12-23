@@ -6,6 +6,7 @@ import { createLogger } from '../config/logger';
 import { jwtSecret } from '../config/jwt';
 import { buildSession } from '../services/session.service';
 import { refreshFlexpaieAccess } from '../services/subscription.service';
+import { linkCompanyToRegistry } from '../services/company-registry/link';
 
 const logger = createLogger();
 const SALT_ROUNDS = 12;
@@ -47,6 +48,8 @@ export const registerCompanyAndUser = async (req: Request, res: Response): Promi
     );
     
     await db.query('COMMIT');
+    // Suggestion picked from the official registry: keep its number (optional, best effort).
+    await linkCompanyToRegistry(companyId, req.body);
 
     const user = userResult.rows[0];
     

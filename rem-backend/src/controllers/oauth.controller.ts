@@ -5,6 +5,7 @@ import { createLogger } from '../config/logger';
 import { db } from '../config/db';
 import { jwtSecret } from '../config/jwt';
 import { buildSession } from '../services/session.service';
+import { linkCompanyToRegistry } from '../services/company-registry/link';
 import {
   OAuthProfile,
   authorizeUrl,
@@ -284,6 +285,8 @@ export const completeOAuthSignup = async (req: Request, res: Response): Promise<
     );
     await client.query('COMMIT');
     logger.info({ companyId: company.rows[0].id, provider: t.provider }, '[OAUTH] Entreprise créée');
+    // Suggestion picked from the official registry: keep its number (optional, best effort).
+    await linkCompanyToRegistry(company.rows[0].id, req.body);
     res.status(201).json(await buildSession(user.rows[0]));
   } catch (error) {
     await client.query('ROLLBACK').catch(() => undefined);
