@@ -17,7 +17,8 @@ CREATE TABLE IF NOT EXISTS company_registry (
   name              text         NOT NULL,            -- dénomination principale, telle que publiée
   -- Nom principal + autres dénominations (abréviation, nom commercial), en minuscules,
   -- sans accents ni ponctuation (voir src/services/company-registry/normalize.ts).
-  name_norm         text         NOT NULL,
+  -- COLLATE "C": byte order, so the B-tree below serves both LIKE 'abc%' and ORDER BY name_norm.
+  name_norm         text COLLATE "C" NOT NULL,
   alt_names         text[],
   legal_form        varchar(80),
   city              varchar(120),
@@ -32,9 +33,9 @@ CREATE TABLE IF NOT EXISTS company_registry (
 -- "Contains / looks like" search.
 CREATE INDEX IF NOT EXISTS company_registry_name_trgm_idx
   ON company_registry USING gin (name_norm gin_trgm_ops);
--- "Starts with" search, per country (prefix matches are ranked first).
-CREATE INDEX IF NOT EXISTS company_registry_country_prefix_idx
-  ON company_registry (country, name_norm text_pattern_ops);
+-- "Starts with" search, per country (prefix matches are ranked first), read in index order.
+CREATE INDEX IF NOT EXISTS company_registry_country_name_idx
+  ON company_registry (country, name_norm);
 
 -- The registry number a company picked from the suggestions when it signed up (optional).
 ALTER TABLE companies ADD COLUMN IF NOT EXISTS registry_id varchar(40);

@@ -43,24 +43,31 @@ export async function suggestCompanies(country: RegistryCountry, rawQuery: strin
 
   // Trigrams need at least 3 characters: with 2, only "starts with" is searched.
   const fuzzy = q.length >= 3;
+  // prefix: the first 64 names in index order (cheap even for "immo"), shortest first.
+  // fuzzy: only when fewer than `limit` names start with the text (one-time filter), so a very
+  // common word never triggers a large trigram scan.
   const sql = `
     WITH prefix AS (
-      SELECT name, registry_id, legal_form, city, postal_code, country, source, source_updated_at,
-             1 AS grp, 1::real AS score
-        FROM company_registry
-       WHERE country = $1 AND name_norm LIKE $2
-       ORDER BY length(name), name
-       LIMIT $3
+      SELECT * FROM (
+        SELECT name, registry_id, legal_form, city, postal_code, country, source,
+               source_updated_at::text AS source_updated_at, 1 AS grp, 1::real AS score
+          FROM company_registry
+         WHERE country = $1 AND name_norm LIKE $2
+         ORDER BY name_norm
+         LIMIT 64
+      ) AS p
+      ORDER BY length(name), name
+      LIMIT $3
     )${fuzzy ? `,
     fuzzy AS (
-      SELECT name, registry_id, legal_form, city, postal_code, country, source, source_updated_at,
-             2 AS grp, word_similarity($4, name_norm) AS score
+      SELECT name, registry_id, legal_form, city, postal_code, country, source,
+             source_updated_at::text AS source_updated_at, 2 AS grp, word_similarity($4, name_norm) AS score
         FROM company_registry
-       WHERE $4 <% name_norm AND country = $1
+       WHERE $4 <% name_norm AND country = $1 AND (SELECT count(*) FROM prefix) < $3
        ORDER BY score DESC, length(name)
        LIMIT $3
     )` : ''}
-    SELECT * FROM prefix${fuzzy ? ' UNION ALL SELECT * FROM fuzzy' : ''}
+    SELECT * FROM (SELECT * FROM prefix${fuzzy ? ' UNION ALL SELECT * FROM fuzzy' : ''}) AS found
      ORDER BY grp, score DESC, length(name), name`;
   const params: unknown[] = [country, `${escapeLike(q)}%`, limit];
   if (fuzzy) params.push(q);

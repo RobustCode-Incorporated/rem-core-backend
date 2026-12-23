@@ -148,7 +148,7 @@ async function main() {
 
         if (flags['rebuild-indexes'] === true) {
           await pool.query('DROP INDEX IF EXISTS company_registry_name_trgm_idx');
-          await pool.query('DROP INDEX IF EXISTS company_registry_country_prefix_idx');
+          await pool.query('DROP INDEX IF EXISTS company_registry_country_name_idx');
           log('index de recherche supprimés le temps de l’import');
         }
         const t1 = Date.now();
@@ -161,7 +161,9 @@ async function main() {
           while (next < chunks.length) {
             const c = chunks[next++];
             const before = done;
-            done += await withRetry(() => upsertRegistryRows(pool, c));
+            // Read `done` only after the await: `done += await …` would lose concurrent updates.
+            const n = await withRetry(() => upsertRegistryRows(pool, c));
+            done += n;
             if (Math.floor(done / 100_000) > Math.floor(before / 100_000)) log(`${done} / ${rows.length}`);
           }
         };
@@ -180,7 +182,7 @@ async function main() {
           const t2 = Date.now();
           await pool.query('SET maintenance_work_mem = \'512MB\'').catch(() => undefined);
           await pool.query('CREATE INDEX IF NOT EXISTS company_registry_name_trgm_idx ON company_registry USING gin (name_norm gin_trgm_ops)');
-          await pool.query('CREATE INDEX IF NOT EXISTS company_registry_country_prefix_idx ON company_registry (country, name_norm text_pattern_ops)');
+          await pool.query('CREATE INDEX IF NOT EXISTS company_registry_country_name_idx ON company_registry (country, name_norm)');
           log(`index recréés en ${((Date.now() - t2) / 1000).toFixed(0)} s`);
         }
         await pool.query('ANALYZE company_registry');
@@ -210,10 +212,10 @@ async function main() {
       }
       if (pool) {
         const r = await pool.query(
-          `SELECT count(*)::int AS n, max(source_updated_at) AS d FROM company_registry WHERE country = 'BE' AND source = $1`,
+          `SELECT count(*)::int AS n, max(source_updated_at)::text AS d FROM company_registry WHERE country = 'BE' AND source = $1`,
           [KBO_SOURCE],
         );
-        log(`company_registry BE/KBO : ${r.rows[0].n} lignes, données du ${r.rows[0].d?.toISOString?.().slice(0, 10) ?? r.rows[0].d}`);
+        log(`company_registry BE/KBO : ${r.rows[0].n} lignes, données du ${r.rows[0].d}`);
       }
     } finally {
       await pool?.end();

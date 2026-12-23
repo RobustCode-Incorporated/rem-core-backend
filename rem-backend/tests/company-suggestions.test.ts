@@ -60,6 +60,9 @@ describe('recherche', () => {
     expect(params).toEqual(['BE', 'boulangerie an%', 8, 'boulangerie an']);
     expect(sql).toMatch(/country = \$1 AND name_norm LIKE \$2/);
     expect(sql).toMatch(/\$4 <% name_norm AND country = \$1/);
+    // Trigrammes seulement si moins de 8 noms commencent par la saisie (coût borné).
+    expect(sql).toMatch(/\(SELECT count\(\*\) FROM prefix\) < \$3/);
+    expect(sql).toMatch(/ORDER BY name_norm\s+LIMIT 64/);
     // "Commence par" avant "ressemble à".
     expect(sql).toMatch(/ORDER BY grp, score DESC/);
   });

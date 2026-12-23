@@ -42,7 +42,7 @@ Migration `migrations/003_company_registry.sql` (additive, rejouable ; numéro 0
 - table `company_registry` (`country`, `source`, `registry_id`, `name`, `name_norm`, `alt_names`, `legal_form`,
   `city`, `postal_code`, `status`, `started_on`, `source_updated_at`, `imported_at`), unique sur
   `(country, source, registry_id)` ;
-- index GIN trigrammes sur `name_norm` + index B-tree `(country, name_norm text_pattern_ops)` pour « commence par » ;
+- index GIN trigrammes sur `name_norm` + index B-tree `(country, name_norm)` pour « commence par » (`name_norm` est en `COLLATE "C"` : le même index sert `LIKE 'abc%'` et le tri) ;
 - `companies.registry_id`, `companies.registry_source` (facultatifs).
 
 `name_norm` = nom principal puis autres dénominations (abréviation, nom commercial, autre langue), normalisés
@@ -91,7 +91,17 @@ Fichier complet du 03/12/2026 (extrait n° 563, données du 02/12/2026) :
 
 Mesure réelle sur la branche Neon de test (PostgreSQL 17) après import complet :
 
-<!-- MEASURES -->
+| Élément | Taille |
+|---|---|
+| Table (1 139 598 lignes, nom moyen 23 caractères ; 96 493 avec d'autres dénominations) | 181 Mo |
+| Index trigrammes GIN (`name_norm`) | 69 Mo |
+| Index « commence par » (`country, name_norm`) | 54 Mo |
+| Contrainte unique (`country, source, registry_id`) | 44 Mo |
+| Clé primaire | 24 Mo |
+| **Total** | **372 Mo** (après `VACUUM FULL` ; ~400 Mo juste après un premier import) |
+
+Coût indicatif sur le plan Neon Launch : ~0,4 Go de stockage en plus sur la branche qui porte les données
+(la branche de production si l'import y est fait). Une branche de test qui ne sert plus peut être supprimée.
 
 Le total reste nettement **sous 1 Go** : le périmètre complet (toute la Belgique) est retenu. Le périmètre reste
 configurable si la facture de stockage Neon (plan Launch) doit baisser : `--region brussels|wallonia|flanders`
@@ -151,7 +161,24 @@ KBO_USER=… KBO_PASSWORD=… npx ts-node --transpile-only scripts/import-kbo.ts
 
 Requête mesurée avec `EXPLAIN ANALYZE` sur la branche de test (1,14 M lignes BE) :
 
-<!-- LATENCY -->
+| Saisie | Chemin | Temps d'exécution serveur |
+|---|---|---|
+| `societe generale` | « commence par » (≥ 8 résultats, trigrammes sautés) | 0,2 ms |
+| `garage du centre` | 3 « commence par » + trigrammes | 30 ms (cache froid) |
+| `boulangeire` (faute de frappe) | trigrammes seuls | 10 ms |
+| `immo` (avant optimisation, tri de 8 353 + 29 429 candidats) | — | 407 ms → corrigé |
+
+Deux choix gardent le coût borné quelle que soit la saisie :
+- « commence par » lit au plus 64 noms **dans l'ordre de l'index** (colonne `name_norm` en `COLLATE "C"`),
+  puis garde les 8 plus courts ;
+- la recherche par trigrammes ne s'exécute **que si moins de 8 noms commencent par la saisie** (filtre
+  ponctuel dans la même requête). Les mots fréquents (`holding`, `invest`, `bvba`, `solutions`, `sprl`…) ont
+  tous ≥ 8 résultats « commence par » : ils ne déclenchent jamais de grand balayage.
+
+Aller-retour mesuré depuis un Mac à Bruxelles (`scripts/bench-suggestions.ts`) : médiane 46 à 305 ms, dominée
+par le réseau (un simple `SELECT 1` y prend 61 à 378 ms, médiane 157 ms). En production, Vercel `fra1` et Neon
+`eu-central-1` sont tous deux à Francfort : le réseau ajoute quelques millisecondes, la cible < 150 ms est tenue
+avec une large marge (les résultats sont en plus mis en cache 5 min par le CDN Vercel).
 
 ## 5. RDC — état des sources officielles (décembre 2026)
 

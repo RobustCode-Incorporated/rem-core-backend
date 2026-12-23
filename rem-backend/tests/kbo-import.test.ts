@@ -63,7 +63,7 @@ describe('readKboFull', () => {
       country: 'BE',
       source: 'KBO',
       name: 'Boulangerie Ançienne Test',
-      altNames: ['Le Pain d\'Or', 'Bakkerij Ançienne Test'],
+      altNames: ['Bakkerij Ançienne Test', 'Le Pain d\'Or'],
       legalForm: 'SRL',
       city: 'Bruxelles',
       postalCode: '1000',
@@ -78,7 +78,7 @@ describe('readKboFull', () => {
   it('limite le périmètre par codes postaux (ex. Bruxelles)', async () => {
     const { rows, stats } = await readKboFull(FULL, { zips: [[1000, 1299]] });
     expect(rows.map((r) => r.registryId)).toEqual(['0100.000.001']);
-    expect(stats.outsideScope).toBe(2);
+    expect(stats.outsideScope).toBe(3); // Liège, Gent, et 006 sans siège connu
   });
 });
 
