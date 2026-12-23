@@ -1,0 +1,3 @@
+"EntityNumber","TypeOfAddress","CountryNL","CountryFR","Zipcode","MunicipalityNL","MunicipalityFR","StreetNL","StreetFR","HouseNumber","Box","ExtraAddressInfo","DateStrikingOff"
+"0100.000.006","REGO",,,"5000","Namen","Namur","Teststraat","Rue du Test","6","","",
+"0100.000.007","REGO",,,"1200","Sint-Lambrechts-Woluwe","Woluwe-Saint-Lambert","Teststraat","Rue du Test","7","","",

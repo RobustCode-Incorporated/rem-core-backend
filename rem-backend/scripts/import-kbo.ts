@@ -56,6 +56,21 @@ function args(argv: string[]) {
 
 const log = (m: string) => console.log(`[kbo] ${m}`);
 
+/** Retries a batch after a dropped connection (Neon compute restart, network): upserts are idempotent. */
+async function withRetry<T>(fn: () => Promise<T>, tries = 6): Promise<T> {
+  for (let i = 1; ; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      const msg = (e as Error).message || '';
+      const transient = /terminated|ECONNRESET|ETIMEDOUT|timeout|Connection|57P01|server closed/i.test(msg);
+      if (!transient || i >= tries) throw e;
+      log(`connexion perdue (${msg}) — nouvel essai ${i}/${tries - 1}`);
+      await new Promise((r) => setTimeout(r, 2000 * i));
+    }
+  }
+}
+
 function targetUrl(flags: Record<string, string | true>): string | null {
   if (typeof flags['target-env'] === 'string') {
     const v = process.env[flags['target-env']];
@@ -115,6 +130,7 @@ async function main() {
       return;
     }
     const pool = url ? new Pool({ connectionString: url, ssl: { rejectUnauthorized: true }, max: 3 }) : null;
+    pool?.on('error', (e) => log(`connexion inactive fermée : ${e.message}`));
 
     try {
       if (pool && flags.migrate === true) {
@@ -144,8 +160,9 @@ async function main() {
         const worker = async () => {
           while (next < chunks.length) {
             const c = chunks[next++];
-            done += await upsertRegistryRows(pool, c);
-            if (done % (batch * 50) < batch) log(`${done} / ${rows.length}`);
+            const before = done;
+            done += await withRetry(() => upsertRegistryRows(pool, c));
+            if (Math.floor(done / 100_000) > Math.floor(before / 100_000)) log(`${done} / ${rows.length}`);
           }
         };
         await Promise.all([worker(), worker(), worker()]);
@@ -187,7 +204,7 @@ async function main() {
         log(`à écrire : ${merged.upserts.length}, à supprimer : ${merged.deletes.length}, ignorées : ${merged.skipped}`);
         if (!pool) return;
         let written = 0;
-        for (let i = 0; i < merged.upserts.length; i += batch) written += await upsertRegistryRows(pool, merged.upserts.slice(i, i + batch));
+        for (let i = 0; i < merged.upserts.length; i += batch) written += await withRetry(() => upsertRegistryRows(pool, merged.upserts.slice(i, i + batch)));
         const removed = await deleteRegistryRows(pool, 'BE', KBO_SOURCE, merged.deletes);
         log(`${written} lignes écrites, ${removed} supprimées`);
       }

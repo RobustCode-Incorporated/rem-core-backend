@@ -1,0 +1,6 @@
+"EntityNumber","TypeOfAddress","CountryNL","CountryFR","Zipcode","MunicipalityNL","MunicipalityFR","StreetNL","StreetFR","HouseNumber","Box","ExtraAddressInfo","DateStrikingOff"
+"0100.000.001","REGO",,,"1000","Brussel","Bruxelles","Teststraat","Rue du Test","1","","",
+"0100.000.002","REGO",,,"4000","Luik","Liège","Teststraat","Rue du Test","2","","",
+"0100.000.003","REGO",,,"1050","Elsene","Ixelles","Teststraat","Rue du Test","3","","",
+"0100.000.005","REGO",,,"9000","Gent","Gent","Voorbeeldstraat","Voorbeeldstraat","5","","",
+"0100.000.005","BAET",,,"1000","Brussel","Bruxelles","Andere","Autre","9","","",
