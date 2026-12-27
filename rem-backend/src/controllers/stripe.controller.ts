@@ -1,27 +1,23 @@
 import { Request, Response } from 'express';
-import Stripe from 'stripe';
 import { db } from '../config/db';
 import { createLogger } from '../config/logger';
+import { planForPrice, processStripeEvent, stripe } from '../services/stripe.service';
 
 const logger = createLogger();
-
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!, {
-  apiVersion: '2026-05-27.dahlia' as any,
-});
-
-const ENDPOINT_SECRET = process.env.STRIPE_WEBHOOK_SECRET!;
-
-const PLAN_MAPPING: Record<string, string> = {
-  [process.env.STRIPE_PRICE_ENTREE!]: 'entrée',
-  [process.env.STRIPE_PRICE_STANDARD!]: 'standard',
-  [process.env.STRIPE_PRICE_PRO!]: 'pro',
-};
 
 // 💳 1. Création de la session d'essai ou de paiement direct (Stripe Checkout)
 export const createCheckoutSession = async (req: Request, res: Response): Promise<void> => {
   // @ts-ignore
   const { companyId } = req.user; 
   const { planPriceId, skipTrial } = req.body;
+
+  // Only REM's own prices: the Stripe account also sells other products.
+  const planType = planForPrice(planPriceId);
+  if (!planType) {
+    logger.error({ planPriceId }, '[STRIPE CHECKOUT] Prix inconnu : vérifier les variables STRIPE_PRICE_*');
+    res.status(400).json({ error: 'Plan inconnu.' });
+    return;
+  }
 
   try {
     const companyCheck = await db.query(
@@ -40,7 +36,6 @@ export const createCheckoutSession = async (req: Request, res: Response): Promis
 
     const frontendBaseUrl = (process.env.FRONTEND_URL || 'https://rem-core-frontend.vercel.app').replace(/\/$/, '');
     
-    const planType = PLAN_MAPPING[planPriceId] || 'entrée';
     const encodedPlanType = encodeURIComponent(planType);
 
     // ✨ FIX TS2694 : Changement du type explicite en 'any' pour éviter le conflit de namespace au build Render
@@ -71,7 +66,7 @@ export const createCheckoutSession = async (req: Request, res: Response): Promis
   }
 };
 
-// 📡 2. Le Webhook Stripe réajusté de manière dynamique (Gestion Essai vs Paiement Immédiat)
+// 📡 2. Le Webhook Stripe : vérifie la signature, puis confie l'événement à stripe.service
 export const handleStripeWebhook = async (req: Request, res: Response): Promise<void> => {
   const sig = req.headers['stripe-signature'];
 
@@ -83,64 +78,22 @@ export const handleStripeWebhook = async (req: Request, res: Response): Promise<
   let event: any;
 
   try {
-    event = stripe.webhooks.constructEvent(req.body, sig, ENDPOINT_SECRET);
+    event = stripe.webhooks.constructEvent(req.body, sig, process.env.STRIPE_WEBHOOK_SECRET!);
   } catch (err: any) {
     logger.error(`[STRIPE WEBHOOK ERROR] Signature invalide : ${err.message}`);
     res.status(400).send(`Webhook Error: ${err.message}`);
     return;
   }
 
-  if (event.type === 'checkout.session.completed') {
-    const session = event.data.object as any;
-
-    const companyId = session.client_reference_id;
-    const stripeSubscriptionId = session.subscription as string;
-    
-    const lineItems = await stripe.checkout.sessions.listLineItems(session.id);
-    const priceId = lineItems.data[0]?.price?.id;
-
-    if (!companyId || !priceId) {
-      logger.error('[STRIPE WEBHOOK] Métadonnées introuvables dans la session.');
-      res.status(400).send('Données de session incomplètes.');
-      return;
-    }
-
-    // Récupération du plan réellement acheté
-    const chosenPlan = PLAN_MAPPING[priceId] || 'entrée';
-
-    try {
-      const subscription = await stripe.subscriptions.retrieve(stripeSubscriptionId);
-      const trialEndTimestamp = subscription.trial_end;
-      
-      const trialEndsAt = trialEndTimestamp ? new Date(trialEndTimestamp * 1000) : null;
-      const activePlanType = trialEndTimestamp ? 'pro' : chosenPlan;
-
-      await db.query(
-        `UPDATE companies 
-         SET plan_type = $1, 
-             chosen_plan = $2, 
-             stripe_subscription_id = $3, 
-             is_premium = true,
-             trial_ends_at = $4,
-             updated_at = NOW() 
-         WHERE id = $5`,
-        [activePlanType, chosenPlan, stripeSubscriptionId, trialEndsAt, companyId]
-      );
-
-      if (trialEndTimestamp) {
-        logger.info(`[STRIPE GIFT] Compagnie ${companyId} configurée en mode Cadeau PRO. Fin de l'essai : ${trialEndsAt}. Plan final prévu : ${chosenPlan.toUpperCase()}`);
-      } else {
-        logger.info(`[STRIPE DIRECT] Compagnie ${companyId} activée DIRECTEMENT sur le plan : ${chosenPlan.toUpperCase()} (Paiement immédiat, aucun essai).`);
-      }
-      
-    } catch (error) {
-      logger.error(error, `[STRIPE BDD ERROR] Erreur lors de l'upgrade de la compagnie ${companyId}`);
-      res.status(500).send('Erreur interne BDD');
-      return;
-    }
+  try {
+    const outcome = await processStripeEvent(event);
+    logger.info({ eventId: event.id, type: event.type, outcome }, '[STRIPE WEBHOOK] Événement traité');
+    res.status(200).json({ received: true });
+  } catch (error) {
+    // Not a 2xx: Stripe delivers the event again later (up to 3 days).
+    logger.error(error, `[STRIPE WEBHOOK] Échec du traitement de ${event.id} (${event.type})`);
+    res.status(500).send('Erreur interne');
   }
-
-  res.status(200).json({ received: true });
 };
 
 // ❌ 3. Annulation Stripe + Suppression Définitive
