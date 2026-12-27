@@ -1,15 +1,19 @@
 import { Request, Response } from 'express';
 import { db } from '../config/db';
 import { createLogger } from '../config/logger';
-import { planForPrice, processStripeEvent, stripe } from '../services/stripe.service';
+import { openCheckout, planForPrice, processStripeEvent, stripe } from '../services/stripe.service';
 
 const logger = createLogger();
 
 // 💳 1. Création de la session d'essai ou de paiement direct (Stripe Checkout)
 export const createCheckoutSession = async (req: Request, res: Response): Promise<void> => {
   // @ts-ignore
-  const { companyId } = req.user; 
+  const { companyId, role } = req.user; 
   const { planPriceId, skipTrial } = req.body;
+  if (role !== 'ADMIN') {
+    res.status(403).json({ code: 'ADMIN_ONLY', error: "Seul l'administrateur gère l'abonnement." });
+    return;
+  }
 
   // Only REM's own prices: the Stripe account also sells other products.
   const planType = planForPrice(planPriceId);
@@ -57,9 +61,18 @@ export const createCheckoutSession = async (req: Request, res: Response): Promis
       };
     }
 
-    const session = await stripe.checkout.sessions.create(sessionParams);
-
-    res.json({ url: session.url });
+    const result = await openCheckout(companyId, sessionParams);
+    if ('conflict' in result) {
+      res.status(409).json({
+        code: result.conflict,
+        error:
+          result.conflict === 'ALREADY_SUBSCRIBED'
+            ? 'Votre entreprise a déjà un abonnement par carte.'
+            : 'Votre paiement est déjà enregistré. Votre accès va s\'ouvrir : ne payez pas une deuxième fois.',
+      });
+      return;
+    }
+    res.json({ url: result.url });
   } catch (error: any) {
     logger.error(error, '[STRIPE CHECKOUT ERROR] Échec de création de session');
     res.status(500).json({ error: error.message });

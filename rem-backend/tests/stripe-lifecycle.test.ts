@@ -30,6 +30,9 @@ const now = () => Math.floor(Date.now() / 1000);
 let app: express.Express;
 let retrieve: jest.SpyInstance;
 let createSession: jest.SpyInstance;
+let listSessions: jest.SpyInstance;
+let expireSession: jest.SpyInstance;
+let sessions: any[];
 let subs: Record<string, any>;
 let eventCount = 0;
 
@@ -52,6 +55,8 @@ beforeAll(async () => {
   const { stripe } = require('../src/services/stripe.service');
   retrieve = jest.spyOn(stripe.subscriptions, 'retrieve');
   createSession = jest.spyOn(stripe.checkout.sessions, 'create');
+  listSessions = jest.spyOn(stripe.checkout.sessions, 'list');
+  expireSession = jest.spyOn(stripe.checkout.sessions, 'expire');
 }, 60_000);
 afterAll(() => mockPg.stop());
 
@@ -62,7 +67,16 @@ beforeEach(async () => {
     if (!subs[id]) throw Object.assign(new Error('No such subscription'), { code: 'resource_missing' });
     return structuredClone(subs[id]);
   });
-  createSession.mockResolvedValue({ url: 'https://checkout.example' });
+  sessions = [];
+  createSession.mockImplementation(async (params: any) => {
+    const session = { id: `cs_${sessions.length + 1}`, status: 'open', subscription: null, ...params, url: 'https://checkout.example' };
+    sessions.push(session);
+    return session;
+  });
+  listSessions.mockImplementation(() => ({ autoPagingToArray: async () => structuredClone(sessions) }));
+  expireSession.mockImplementation(async (id: string) => {
+    sessions.find((s) => s.id === id).status = 'expired';
+  });
   await mockPg.query('DELETE FROM companies');
 });
 
@@ -377,10 +391,10 @@ describe('entreprises que Stripe ne doit jamais couper', () => {
 });
 
 describe('POST /api/stripe/checkout', () => {
-  const buy = (planPriceId: any) =>
+  const buy = (planPriceId: any, role = 'ADMIN') =>
     request(app)
       .post('/api/stripe/checkout')
-      .set('Authorization', `Bearer ${jwt.sign({ id: 'u1', companyId: COMPANY, role: 'ADMIN' }, process.env.JWT_SECRET!)}`)
+      .set('Authorization', `Bearer ${jwt.sign({ id: 'u1', companyId: COMPANY, role }, process.env.JWT_SECRET!)}`)
       .send({ planPriceId });
 
   it('refuse un prix inconnu, absent ou « undefined »', async () => {
@@ -398,5 +412,105 @@ describe('POST /api/stripe/checkout', () => {
       client_reference_id: COMPANY,
       success_url: expect.stringContaining('chosen_plan=standard'),
     });
+  });
+
+  it('réservé à l’administrateur', async () => {
+    await company();
+    const res = await buy('price_s', 'STAFF');
+    expect([res.status, res.body.code]).toEqual([403, 'ADMIN_ONLY']);
+    expect(createSession).not.toHaveBeenCalled();
+  });
+
+  it.each(['active', 'trialing', 'past_due'])('abonnement %s : pas de deuxième achat', async (status) => {
+    await company({ is_premium: true, billing_provider: 'stripe', stripe_subscription_id: 'sub_1' });
+    setSub('sub_1', status);
+    const res = await buy('price_p');
+    expect([res.status, res.body.code]).toEqual([409, 'ALREADY_SUBSCRIBED']);
+    expect(createSession).not.toHaveBeenCalled();
+  });
+
+  it.each(['canceled', 'unpaid'])('abonnement %s : l’achat est de nouveau possible', async (status) => {
+    await company({ billing_provider: 'stripe', stripe_subscription_id: 'sub_1' });
+    setSub('sub_1', status);
+    expect((await buy('price_p')).status).toBe(200);
+  });
+
+  it('abonnement introuvable chez Stripe : l’achat est possible', async () => {
+    await company({ stripe_subscription_id: 'sub_gone' });
+    expect((await buy('price_p')).status).toBe(200);
+  });
+
+  it('déjà payé, webhook pas encore reçu : pas de deuxième achat', async () => {
+    await company();
+    setSub('sub_1', 'active');
+    sessions = [{ id: 'cs_a', status: 'complete', mode: 'subscription', client_reference_id: COMPANY, subscription: 'sub_1' }];
+    const res = await buy('price_s');
+    expect([res.status, res.body.code]).toEqual([409, 'ACTIVATION_PENDING']);
+    subs.sub_1.status = 'canceled';
+    expect((await buy('price_s')).status).toBe(200);
+  });
+
+  it('ferme la page de paiement restée ouverte, sans toucher à celles des autres', async () => {
+    await company();
+    sessions = [
+      { id: 'cs_other', status: 'open', mode: 'subscription', client_reference_id: 'another-company' },
+      { id: 'cs_product', status: 'open', mode: 'payment', client_reference_id: COMPANY },
+    ];
+    await Promise.all([buy('price_s'), buy('price_p')]);
+    const open = sessions.filter((s) => s.status === 'open').map((s) => s.id);
+    expect(open).toEqual(['cs_other', 'cs_product', 'cs_4']);
+  });
+
+  it('Stripe injoignable : aucune page de paiement ouverte', async () => {
+    await company({ stripe_subscription_id: 'sub_1' });
+    retrieve.mockRejectedValue(new Error('timeout'));
+    expect((await buy('price_s')).status).toBe(500);
+    expect(createSession).not.toHaveBeenCalled();
+  });
+});
+
+describe('Accès aux données de l’entreprise', () => {
+  const past = new Date(Date.now() - DAY * 1000);
+  const later = new Date(Date.now() + DAY * 1000);
+  const auth = () => `Bearer ${jwt.sign({ id: 'u1', companyId: COMPANY, role: 'ADMIN' }, process.env.JWT_SECRET!)}`;
+  const products = () => request(app).get('/api/products').set('Authorization', auth());
+
+  beforeAll(() =>
+    mockPg.query(`CREATE TABLE products (id int, name varchar, purchase_price numeric, selling_price numeric,
+      stock_quantity int, min_stock_alert int, currency varchar, created_at timestamptz, company_id uuid)`),
+  );
+
+  it('se ferme dès la fin de l’abonnement, avec le même jeton', async () => {
+    await company({ is_premium: true, plan_type: 'standard', billing_provider: 'stripe', stripe_subscription_id: 'sub_1' });
+    setSub('sub_1', 'active');
+    expect((await products()).status).toBe(200);
+    await deleted('sub_1');
+    const res = await products();
+    expect([res.status, res.body.code]).toEqual([402, 'SUBSCRIPTION_REQUIRED']);
+  });
+
+  it.each([
+    ['compte illimité', { plan_type: 'unlimited', is_premium: false }, 200],
+    ['activé à la main', { is_premium: true }, 200],
+    ['jamais abonné', {}, 402],
+    ['FlexPaie payé', { billing_provider: 'flexpaie', paid_until: later }, 200],
+    ['FlexPaie expiré, drapeau pas encore à jour', { billing_provider: 'flexpaie', is_premium: true, paid_until: past }, 402],
+    ['essai FlexPaie en cours', { billing_provider: 'flexpaie', trial_ends_at: later.toISOString() }, 200],
+    ['essai FlexPaie terminé', { billing_provider: 'flexpaie', is_premium: true, trial_ends_at: past.toISOString() }, 402],
+  ])('%s', async (_name, fields, status) => {
+    await company(fields);
+    expect((await products()).status).toBe(status);
+  });
+
+  it('couvre toutes les données métier et laisse le compte et la facturation joignables', async () => {
+    await company();
+    for (const path of ['/api/sales', '/api/sales/documents', '/api/resellers', '/api/resellers/me/stock', '/api/analytics/products', '/api/products'])
+      expect([path, (await request(app).get(path).set('Authorization', auth())).status]).toEqual([path, 402]);
+    for (const path of ['/api/billing/overview', `/api/auth/companies/${COMPANY}`])
+      expect([path, (await request(app).get(path).set('Authorization', auth())).status]).toEqual([path, 200]);
+  });
+
+  it('sans jeton : 401 comme avant', async () => {
+    expect((await request(app).get('/api/products')).status).toBe(401);
   });
 });

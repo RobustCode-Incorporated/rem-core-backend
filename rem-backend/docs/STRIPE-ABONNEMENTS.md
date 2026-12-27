@@ -30,6 +30,14 @@ Tout le reste reçoit 200 et ne change rien.
 
 Ne sont jamais coupés par Stripe : les comptes `unlimited`, les entreprises premium sans abonnement Stripe, et celles dont une période FlexPaie est en cours.
 
+## Contrôle de l'accès
+
+Chaque requête vers `/api/sales`, `/api/resellers`, `/api/analytics` et `/api/products` vérifie l'accès de l'entreprise en base (`subscription.middleware.ts`). Accès fermé : `402` avec `code: SUBSCRIPTION_REQUIRED`, même si la session était déjà ouverte. La connexion, le profil de l'entreprise, la facturation et la suppression du compte restent joignables.
+
+## Pas de double achat
+
+`POST /api/stripe/checkout` est réservé au rôle `ADMIN` et répond `409` si l'abonnement enregistré est en cours (`ALREADY_SUBSCRIBED`) ou si un paiement récent attend son webhook (`ACTIVATION_PENDING`). Une page de paiement restée ouverte est fermée avant d'en créer une autre.
+
 ## Réglages Stripe à vérifier
 
 - Événements du point de terminaison : `checkout.session.completed`, `invoice.paid`, `invoice.payment_failed`, `customer.subscription.updated`, `customer.subscription.deleted`.

@@ -20,6 +20,7 @@ import { deleteCompany } from './controllers/company-deletion.controller';
 
 // IMPORT MIDDLEWARE D'AUTHENTIFICATION HARMONISÉ
 import { requireAuth } from './middlewares/auth.middleware'; 
+import { requireActiveCompany } from './middlewares/subscription.middleware';
 
 const logger = createLogger();
 const app = express();
@@ -54,6 +55,8 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 });
 
 // Aiguillage des modules applicatifs
+// Données métier : réservées aux entreprises dont l'accès est ouvert (402 sinon).
+app.use(['/api/sales', '/api/resellers', '/api/analytics', '/api/products'], requireActiveCompany);
 app.use('/api/sales', salesRouter); 
 app.use('/api/auth', authRouter);
 app.use('/api/resellers', resellerRouter);
