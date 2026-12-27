@@ -12,6 +12,8 @@ import { resellerRouter } from './routes/reseller.routes';
 import analyticsRoutes from './routes/analytics.routes';
 import { routeRouter } from './routes/route.routes';
 import { billingRouter } from './routes/billing.routes';
+import { companyRouter } from './routes/company.routes';
+import { parseRate } from './services/companyLegal.service';
 import { flexpaieWebhook } from './controllers/flexpaie.controller';
 
 // Import des contrôleurs Stripe
@@ -47,6 +49,7 @@ app.options('*', cors());
 // Elle se place donc impérativement AVANT app.use(express.json())
 app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), handleStripeWebhook);
 // Toutes les routes définies après cette ligne intercepteront du JSON standard
+app.use('/api/company', companyRouter); // Identité légale et TVA (corps JSON plus grand : logo)
 app.use(express.json());
 
 app.use((req: Request, res: Response, next: NextFunction) => {
@@ -78,7 +81,7 @@ app.get('/api/products', requireAuth, async (req: Request, res: Response): Promi
 
   try {
     const result = await db.query(
-      'SELECT id, name, purchase_price, selling_price, stock_quantity, min_stock_alert, currency, created_at FROM products WHERE company_id = $1 ORDER BY name ASC', 
+      'SELECT id, name, purchase_price, selling_price, stock_quantity, min_stock_alert, currency, vat_rate, created_at FROM products WHERE company_id = $1 ORDER BY name ASC', 
       [companyId]
     );
     res.status(200).json(result.rows);
@@ -90,14 +93,20 @@ app.get('/api/products', requireAuth, async (req: Request, res: Response): Promi
 
 // Création d'un produit
 app.post('/api/products', requireAuth, async (req: Request, res: Response): Promise<void> => {
-  const { name, purchasePrice, sellingPrice, stockQuantity, minStockAlert, currency } = req.body;
+  const { name, purchasePrice, sellingPrice, stockQuantity, minStockAlert, currency, vatRate } = req.body;
   const company_id = (req as any).user.companyId as string;
+  // Empty = VAT rate of the company.
+  const vat = vatRate === undefined || vatRate === null || vatRate === '' ? null : parseRate(vatRate);
+  if (vat === null && vatRate !== undefined && vatRate !== null && vatRate !== '') {
+    res.status(400).json({ error: 'Taux de TVA invalide.' });
+    return;
+  }
 
   try {
     const result = await db.query(
-      `INSERT INTO products (name, purchase_price, selling_price, stock_quantity, min_stock_alert, currency, company_id) 
-       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
-      [name, purchasePrice, sellingPrice, stockQuantity, minStockAlert, currency, company_id]
+      `INSERT INTO products (name, purchase_price, selling_price, stock_quantity, min_stock_alert, currency, company_id, vat_rate) 
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
+      [name, purchasePrice, sellingPrice, stockQuantity, minStockAlert, currency, company_id, vat]
     );
     res.status(201).json(result.rows[0]);
   } catch (error) {

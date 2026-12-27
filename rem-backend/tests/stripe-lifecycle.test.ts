@@ -477,7 +477,7 @@ describe('Accès aux données de l’entreprise', () => {
 
   beforeAll(() =>
     mockPg.query(`CREATE TABLE products (id int, name varchar, purchase_price numeric, selling_price numeric,
-      stock_quantity int, min_stock_alert int, currency varchar, created_at timestamptz, company_id uuid)`),
+      stock_quantity int, min_stock_alert int, currency varchar, vat_rate numeric, created_at timestamptz, company_id uuid)`),
   );
 
   it('se ferme dès la fin de l’abonnement, avec le même jeton', async () => {

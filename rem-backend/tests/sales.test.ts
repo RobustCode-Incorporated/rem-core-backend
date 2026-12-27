@@ -25,6 +25,7 @@ jest.mock('../src/middlewares/auth.middleware', () => ({
 jest.mock('../src/config/db', () => ({
   db: {
     query: jest.fn(),
+    connect: jest.fn(),
     end: jest.fn(),
   },
 }));
@@ -44,9 +45,15 @@ describe('📈 Suite de Tests TDD - Module REM Sales', () => {
   });
 
   it('crée la facture dans l entreprise du jeton, même si la requête en désigne une autre', async () => {
+    const release = jest.fn();
+    jest.mocked(db.connect).mockResolvedValue({ query: mockedDbQuery, release } as any);
     mockedDbQuery.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM companies')) {
+        return { rows: [{ id: 'c', name: 'Boutique', currency: 'XOF', vat_liable: null, prices_include_vat: true }] } as any;
+      }
+      if (sql.includes('FROM public.clients')) return { rows: [{ id: 'client-999' }] } as any;
       if (sql.includes('FROM public.products')) {
-        return { rows: [{ id: 'prod-1', selling_price: 50000, name: 'Ordinateur' }] } as any;
+        return { rows: [{ id: 'prod-1', selling_price: '50000', name: 'Ordinateur', currency: 'XOF', vat_rate: null }] } as any;
       }
       if (sql.includes('INSERT INTO documents')) return { rows: [{ id: 'doc-12345' }] } as any;
       return { rows: [], rowCount: 1 } as any;
@@ -67,7 +74,9 @@ describe('📈 Suite de Tests TDD - Module REM Sales', () => {
     expect(productLookup?.[1]).toEqual(['prod-1', 'bf30cd12-9c1d-4074-b4a0-000000000000']);
     const insert = mockedDbQuery.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO documents'));
     expect(insert?.[1]?.[0]).toBe('bf30cd12-9c1d-4074-b4a0-000000000000');
-    expect(insert?.[1]?.[5]).toBe(150000);
+    expect(insert?.[1]?.[5]).toBe('150000');
+    expect(response.body.totalAmount).toBe(150000);
+    expect(release).toHaveBeenCalledTimes(1);
     const allParams = mockedDbQuery.mock.calls.flatMap(([, params]) => (params as unknown[]) ?? []);
     expect(allParams).not.toContain('another-company');
   });
