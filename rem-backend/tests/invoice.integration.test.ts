@@ -32,7 +32,7 @@ suite('Factures sur un vrai PostgreSQL', () => {
 
   /** One company with its administrator, one depot and two products in stock. */
   async function company(key: string, country: string, currency: string) {
-    ids[key] = (await one('INSERT INTO companies (name, country, currency) VALUES ($1, $2, $3) RETURNING id', [key, country, currency])).id;
+    ids[key] = (await one('INSERT INTO companies (name, country, currency, is_premium) VALUES ($1, $2, $3, true) RETURNING id', [key, country, currency])).id;
     for (const role of ['ADMIN', 'STAFF']) {
       ids[`${key}_${role}`] = (await one(
         'INSERT INTO users (company_id, first_name, last_name, email, role) VALUES ($1, $2, $2, $3, $4) RETURNING id',
