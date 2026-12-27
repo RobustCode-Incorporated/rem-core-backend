@@ -15,7 +15,8 @@ import { billingRouter } from './routes/billing.routes';
 import { flexpaieWebhook } from './controllers/flexpaie.controller';
 
 // Import des contrôleurs Stripe
-import { createCheckoutSession, handleStripeWebhook, deleteCompanyAccount } from './controllers/stripe.controller';
+import { createCheckoutSession, handleStripeWebhook } from './controllers/stripe.controller';
+import { deleteCompany } from './controllers/company-deletion.controller';
 
 // IMPORT MIDDLEWARE D'AUTHENTIFICATION HARMONISÉ
 import { requireAuth } from './middlewares/auth.middleware'; 
@@ -65,7 +66,7 @@ app.post('/api/webhooks/flexpaie', flexpaieWebhook); // Proxy OSRM pour les itin
 // 💳 Routes de Facturation & Abonnements Stripe sécurisées
 // L'injection de requireAuth permet d'alimenter correctement req.user pour le contrôleur !
 app.post('/api/stripe/checkout', requireAuth, createCheckoutSession);
-app.delete('/api/stripe/cancel-account', requireAuth, deleteCompanyAccount);
+app.delete('/api/stripe/cancel-account', requireAuth, deleteCompany);
 
 // Récupération du catalogue produits
 app.get('/api/products', requireAuth, async (req: Request, res: Response): Promise<void> => {
