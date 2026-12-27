@@ -17,10 +17,12 @@ import { parseRate } from './services/companyLegal.service';
 import { flexpaieWebhook } from './controllers/flexpaie.controller';
 
 // Import des contrôleurs Stripe
-import { createCheckoutSession, handleStripeWebhook, deleteCompanyAccount } from './controllers/stripe.controller';
+import { createCheckoutSession, handleStripeWebhook } from './controllers/stripe.controller';
+import { deleteCompany } from './controllers/company-deletion.controller';
 
 // IMPORT MIDDLEWARE D'AUTHENTIFICATION HARMONISÉ
 import { requireAuth } from './middlewares/auth.middleware'; 
+import { requireActiveCompany } from './middlewares/subscription.middleware';
 
 const logger = createLogger();
 const app = express();
@@ -56,6 +58,8 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 });
 
 // Aiguillage des modules applicatifs
+// Données métier : réservées aux entreprises dont l'accès est ouvert (402 sinon).
+app.use(['/api/sales', '/api/resellers', '/api/analytics', '/api/products'], requireActiveCompany);
 app.use('/api/sales', salesRouter); 
 app.use('/api/auth', authRouter);
 app.use('/api/resellers', resellerRouter);
@@ -68,7 +72,7 @@ app.post('/api/webhooks/flexpaie', flexpaieWebhook); // Proxy OSRM pour les itin
 // 💳 Routes de Facturation & Abonnements Stripe sécurisées
 // L'injection de requireAuth permet d'alimenter correctement req.user pour le contrôleur !
 app.post('/api/stripe/checkout', requireAuth, createCheckoutSession);
-app.delete('/api/stripe/cancel-account', requireAuth, deleteCompanyAccount);
+app.delete('/api/stripe/cancel-account', requireAuth, deleteCompany);
 
 // Récupération du catalogue produits
 app.get('/api/products', requireAuth, async (req: Request, res: Response): Promise<void> => {

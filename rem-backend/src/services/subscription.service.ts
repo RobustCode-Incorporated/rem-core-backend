@@ -17,6 +17,20 @@ export async function refreshFlexpaieAccess(companyId: string): Promise<void> {
   );
 }
 
+// Whether the company may use REM right now, whatever pays for it. Read-only, checked on
+// every business request: a session opened before the subscription ended stops working.
+export async function hasAccess(companyId: string): Promise<boolean> {
+  const r = await db.query(
+    `SELECT plan_type IS NOT DISTINCT FROM 'unlimited'
+            OR CASE WHEN billing_provider = 'flexpaie'
+                    THEN COALESCE(COALESCE(paid_until, trial_ends_at AT TIME ZONE 'UTC') > now(), false)
+                    ELSE COALESCE(is_premium, false) END AS access
+       FROM companies WHERE id = $1`,
+    [companyId],
+  );
+  return r.rows[0]?.access === true;
+}
+
 export const PLANS = ['entrée', 'standard', 'pro'] as const;
 export type Plan = (typeof PLANS)[number];
 

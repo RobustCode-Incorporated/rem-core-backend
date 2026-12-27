@@ -1,15 +1,19 @@
 import { Request, Response } from 'express';
 import { db } from '../config/db';
 import { createLogger } from '../config/logger';
-import { planForPrice, processStripeEvent, stripe } from '../services/stripe.service';
+import { openCheckout, planForPrice, processStripeEvent, stripe } from '../services/stripe.service';
 
 const logger = createLogger();
 
 // 💳 1. Création de la session d'essai ou de paiement direct (Stripe Checkout)
 export const createCheckoutSession = async (req: Request, res: Response): Promise<void> => {
   // @ts-ignore
-  const { companyId } = req.user; 
+  const { companyId, role } = req.user; 
   const { planPriceId, skipTrial } = req.body;
+  if (role !== 'ADMIN') {
+    res.status(403).json({ code: 'ADMIN_ONLY', error: "Seul l'administrateur gère l'abonnement." });
+    return;
+  }
 
   // Only REM's own prices: the Stripe account also sells other products.
   const planType = planForPrice(planPriceId);
@@ -57,9 +61,18 @@ export const createCheckoutSession = async (req: Request, res: Response): Promis
       };
     }
 
-    const session = await stripe.checkout.sessions.create(sessionParams);
-
-    res.json({ url: session.url });
+    const result = await openCheckout(companyId, sessionParams);
+    if ('conflict' in result) {
+      res.status(409).json({
+        code: result.conflict,
+        error:
+          result.conflict === 'ALREADY_SUBSCRIBED'
+            ? 'Votre entreprise a déjà un abonnement par carte.'
+            : 'Votre paiement est déjà enregistré. Votre accès va s\'ouvrir : ne payez pas une deuxième fois.',
+      });
+      return;
+    }
+    res.json({ url: result.url });
   } catch (error: any) {
     logger.error(error, '[STRIPE CHECKOUT ERROR] Échec de création de session');
     res.status(500).json({ error: error.message });
@@ -93,39 +106,5 @@ export const handleStripeWebhook = async (req: Request, res: Response): Promise<
     // Not a 2xx: Stripe delivers the event again later (up to 3 days).
     logger.error(error, `[STRIPE WEBHOOK] Échec du traitement de ${event.id} (${event.type})`);
     res.status(500).send('Erreur interne');
-  }
-};
-
-// ❌ 3. Annulation Stripe + Suppression Définitive
-export const deleteCompanyAccount = async (req: Request, res: Response): Promise<void> => {
-  // @ts-ignore
-  const { companyId } = req.user;
-
-  try {
-    const companyQuery = await db.query('SELECT stripe_subscription_id, plan_type FROM companies WHERE id = $1', [companyId]);
-    
-    if (!companyQuery.rows[0]) {
-      res.status(404).json({ error: "Entreprise introuvable." });
-      return;
-    }
-
-    const { stripe_subscription_id, plan_type } = companyQuery.rows[0];
-
-    if (plan_type === 'unlimited') {
-      res.status(403).json({ error: "Action interdite : Le compte SuperAdmin ne peut pas être supprimé." });
-      return;
-    }
-
-    if (stripe_subscription_id) {
-      await stripe.subscriptions.cancel(stripe_subscription_id);
-      logger.info({ stripe_subscription_id }, '[STRIPE] Abonnement résilié avec succès.');
-    }
-
-    await db.query('DELETE FROM companies WHERE id = $1', [companyId]);
-    logger.info({ companyId }, '[BDD] Espace REM entièrement nettoyé.');
-
-    res.json({ message: "Abonnement résilié et espace REM intégralement supprimé." });
-  } catch (error: any) {
-    res.status(500).json({ error: error.message });
   }
 };
