@@ -53,6 +53,12 @@ export type StripeOutcome = 'ignored' | 'unchanged' | 'granted' | 'ended';
 // The company row stays locked while Stripe is asked for the current state.
 const retrieve = (id: string): Promise<any> => stripe.subscriptions.retrieve(id, {}, { timeout: 8_000, maxNetworkRetries: 1 });
 
+const retrieveIfExists = (id: string): Promise<any | null> =>
+  retrieve(id).catch((error: any) => {
+    if (error?.code === 'resource_missing') return null;
+    throw error;
+  });
+
 const COMPANY = `SELECT id, plan_type, chosen_plan, stripe_subscription_id, billing_provider,
         COALESCE(paid_until > now(), false) AS paid_ahead,
         billing_provider = 'flexpaie'
@@ -144,10 +150,7 @@ async function applyCheckout(sql: Sql, company: any, subscriptionId: string): Pr
   if (!grantsAccess(subscription)) return 'unchanged';
 
   if (stored) {
-    const current = await retrieve(stored).catch((error: any) => {
-      if (error?.code === 'resource_missing') return null;
-      throw error;
-    });
+    const current = await retrieveIfExists(stored);
     if (current && grantsAccess(current)) {
       logger.error(
         { companyId: company.id, stored, subscriptionId },
@@ -198,4 +201,53 @@ async function endAccess(sql: Sql, company: any, forget: boolean): Promise<Strip
   }
   logger.info({ companyId: company.id, forget }, '[STRIPE] Accès terminé');
   return 'ended';
+}
+
+export type CheckoutResult = { url: string | null } | { conflict: 'ALREADY_SUBSCRIBED' | 'ACTIVATION_PENDING' };
+
+// Stripe redelivers a failed event for up to 3 days; an unpaid session lives 24 hours at most.
+const RECENT_SESSIONS_SECONDS = 3 * 86_400;
+
+// Opens a Stripe Checkout page, unless the company already has a subscription. The company
+// stays locked meanwhile, so two simultaneous requests are handled one after the other.
+export async function openCheckout(companyId: string, params: any): Promise<CheckoutResult> {
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const found = await client.query('SELECT stripe_subscription_id FROM companies WHERE id = $1 FOR UPDATE', [companyId]);
+    const result = await checkoutOrConflict(companyId, found.rows[0]?.stripe_subscription_id, params);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function checkoutOrConflict(companyId: string, stored: string | null, params: any): Promise<CheckoutResult> {
+  if (stored && (await isRunning(stored))) return { conflict: 'ALREADY_SUBSCRIBED' };
+
+  // The account is shared with other products: only this company's sessions matter.
+  const sessions = await stripe.checkout.sessions
+    .list({ created: { gte: Math.floor(Date.now() / 1000) - RECENT_SESSIONS_SECONDS }, limit: 100 }, { timeout: 8_000 })
+    .autoPagingToArray({ limit: 1_000 });
+  const mine = sessions.filter((s) => s.client_reference_id === companyId && s.mode === 'subscription');
+
+  // Paid, but the webhook has not reached REM yet.
+  for (const session of mine) {
+    const id = session.status === 'complete' ? idOf(session.subscription) : null;
+    if (id && id !== stored && (await isRunning(id))) return { conflict: 'ACTIVATION_PENDING' };
+  }
+  // A payment page left open in another tab could still be paid: close it first.
+  for (const session of mine.filter((s) => s.status === 'open')) await stripe.checkout.sessions.expire(session.id);
+
+  const session = await stripe.checkout.sessions.create(params);
+  return { url: session.url };
+}
+
+async function isRunning(subscriptionId: string): Promise<boolean> {
+  const subscription = await retrieveIfExists(subscriptionId);
+  return Boolean(subscription) && grantsAccess(subscription);
 }
