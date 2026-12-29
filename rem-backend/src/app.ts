@@ -13,13 +13,17 @@ import analyticsRoutes from './routes/analytics.routes';
 import { routeRouter } from './routes/route.routes';
 import { billingRouter } from './routes/billing.routes';
 import { internalFinanceCreditsRouter } from './routes/internalFinanceCredits.routes';
+import { companyRouter } from './routes/company.routes';
+import { parseRate } from './services/companyLegal.service';
 import { flexpaieWebhook } from './controllers/flexpaie.controller';
 
 // Import des contrôleurs Stripe
-import { createCheckoutSession, handleStripeWebhook, deleteCompanyAccount } from './controllers/stripe.controller';
+import { createCheckoutSession, handleStripeWebhook } from './controllers/stripe.controller';
+import { deleteCompany } from './controllers/company-deletion.controller';
 
 // IMPORT MIDDLEWARE D'AUTHENTIFICATION HARMONISÉ
 import { requireAuth } from './middlewares/auth.middleware'; 
+import { requireActiveCompany } from './middlewares/subscription.middleware';
 
 const logger = createLogger();
 const app = express();
@@ -46,6 +50,7 @@ app.options('*', cors());
 // Elle se place donc impérativement AVANT app.use(express.json())
 app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), handleStripeWebhook);
 // Toutes les routes définies après cette ligne intercepteront du JSON standard
+app.use('/api/company', companyRouter); // Identité légale et TVA (corps JSON plus grand : logo)
 app.use(express.json());
 
 app.use((req: Request, res: Response, next: NextFunction) => {
@@ -57,6 +62,8 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 app.use('/api/internal/finance-credits', internalFinanceCreditsRouter);
 
 // Aiguillage des modules applicatifs
+// Données métier : réservées aux entreprises dont l'accès est ouvert (402 sinon).
+app.use(['/api/sales', '/api/resellers', '/api/analytics', '/api/products'], requireActiveCompany);
 app.use('/api/sales', salesRouter); 
 app.use('/api/auth', authRouter);
 app.use('/api/resellers', resellerRouter);
@@ -69,7 +76,7 @@ app.post('/api/webhooks/flexpaie', flexpaieWebhook); // Proxy OSRM pour les itin
 // 💳 Routes de Facturation & Abonnements Stripe sécurisées
 // L'injection de requireAuth permet d'alimenter correctement req.user pour le contrôleur !
 app.post('/api/stripe/checkout', requireAuth, createCheckoutSession);
-app.delete('/api/stripe/cancel-account', requireAuth, deleteCompanyAccount);
+app.delete('/api/stripe/cancel-account', requireAuth, deleteCompany);
 
 // Récupération du catalogue produits
 app.get('/api/products', requireAuth, async (req: Request, res: Response): Promise<void> => {
@@ -78,7 +85,7 @@ app.get('/api/products', requireAuth, async (req: Request, res: Response): Promi
 
   try {
     const result = await db.query(
-      'SELECT id, name, purchase_price, selling_price, stock_quantity, min_stock_alert, currency, created_at FROM products WHERE company_id = $1 ORDER BY name ASC', 
+      'SELECT id, name, purchase_price, selling_price, stock_quantity, min_stock_alert, currency, vat_rate, created_at FROM products WHERE company_id = $1 ORDER BY name ASC', 
       [companyId]
     );
     res.status(200).json(result.rows);
@@ -90,14 +97,20 @@ app.get('/api/products', requireAuth, async (req: Request, res: Response): Promi
 
 // Création d'un produit
 app.post('/api/products', requireAuth, async (req: Request, res: Response): Promise<void> => {
-  const { name, purchasePrice, sellingPrice, stockQuantity, minStockAlert, currency } = req.body;
+  const { name, purchasePrice, sellingPrice, stockQuantity, minStockAlert, currency, vatRate } = req.body;
   const company_id = (req as any).user.companyId as string;
+  // Empty = VAT rate of the company.
+  const vat = vatRate === undefined || vatRate === null || vatRate === '' ? null : parseRate(vatRate);
+  if (vat === null && vatRate !== undefined && vatRate !== null && vatRate !== '') {
+    res.status(400).json({ error: 'Taux de TVA invalide.' });
+    return;
+  }
 
   try {
     const result = await db.query(
-      `INSERT INTO products (name, purchase_price, selling_price, stock_quantity, min_stock_alert, currency, company_id) 
-       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
-      [name, purchasePrice, sellingPrice, stockQuantity, minStockAlert, currency, company_id]
+      `INSERT INTO products (name, purchase_price, selling_price, stock_quantity, min_stock_alert, currency, company_id, vat_rate) 
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
+      [name, purchasePrice, sellingPrice, stockQuantity, minStockAlert, currency, company_id, vat]
     );
     res.status(201).json(result.rows[0]);
   } catch (error) {

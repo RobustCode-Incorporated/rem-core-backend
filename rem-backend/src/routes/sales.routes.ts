@@ -6,7 +6,9 @@ import {
   updateDocumentStatus, 
   syncOfflineDocument,
   getSalesDocuments,
-  processRetailCheckout 
+  processRetailCheckout,
+  getDocumentInvoice,
+  issueDocumentInvoice
 } from '../controllers/sales.controller';
 import { 
   getResellersLiveLocation, 
@@ -45,6 +47,20 @@ router.get('/documents', requireAuth, getSalesDocuments);
  * @access  Protégé (Requiert une session active et un Token JWT valide)
  */
 router.get('/documents/:id/items', requireAuth, getDocumentItems);
+
+/**
+ * @route   GET /api/sales/documents/:id/invoice
+ * @desc    Données d'impression : identité de l'entreprise, client, lignes, TVA (figées si la facture est émise)
+ * @access  Protégé (l'entreprise du jeton ; un revendeur ne lit que ses ventes)
+ */
+router.get('/documents/:id/invoice', requireAuth, getDocumentInvoice);
+
+/**
+ * @route   POST /api/sales/documents/:id/invoice
+ * @desc    Émet la facture d'une vente déjà enregistrée (numéro suivant, total inchangé)
+ * @access  Administrateur
+ */
+router.post('/documents/:id/invoice', requireAuth, issueDocumentInvoice);
 
 /**
  * @route   POST /api/sales/documents
