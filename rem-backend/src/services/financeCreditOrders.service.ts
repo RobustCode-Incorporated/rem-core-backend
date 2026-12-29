@@ -15,6 +15,17 @@ import {
   reversePurchase,
   restorePurchase,
 } from './financeCredits.service';
+import {
+  CustomerRow,
+  Sale,
+  amountsFor,
+  buildSale,
+  issueCreditInvoice,
+  issueRefundNote,
+  missingCustomerFields,
+  ruleFor,
+  sellerConfig,
+} from './financeInvoices.service';
 
 const logger = createLogger();
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -61,20 +72,50 @@ export interface EuroPack {
   bonusPercent: number;
 }
 
-// The packs on sale by card; empty while the prices or the Stripe keys are missing. The
-// bonus is computed on the euro prices, against the smallest pack on sale.
-export function euroPacks(): EuroPack[] {
-  if (!process.env.STRIPE_SECRET_KEY || !process.env.STRIPE_WEBHOOK_SECRET) return [];
+export interface EuroOffer {
+  /** Empty: card purchases are closed (or the price is not known yet, see missing). */
+  packs: EuroPack[];
+  /** Legal identity fields the customer has to fill in before it can buy. */
+  missing: string[];
+  open: boolean;
+  /** Null until the customer is known well enough. */
+  tax: { regime: string; rate: string | null; mention: string } | null;
+  sale: ((pack: EuroPack) => Sale) | null;
+}
+
+// What this customer can buy, at the price it pays. Closed while the prices, the seller's
+// identity, a tax rule for this customer or the Stripe keys are missing. The bonus is
+// computed on the price list, against the smallest pack on sale.
+export function euroOffer(customer: CustomerRow): EuroOffer {
+  const closed: EuroOffer = { packs: [], missing: [], open: false, tax: null, sale: null };
+  if (!process.env.STRIPE_SECRET_KEY || !process.env.STRIPE_WEBHOOK_SECRET) return closed;
   const prices = euroPackPrices();
-  const onSale = FINANCE_CREDIT_PACKS.filter((p) => prices.has(p.id));
-  if (!onSale.length) return [];
-  const base = onSale[0].credits / prices.get(onSale[0].id)!;
-  return onSale.map((p) => ({
-    id: p.id,
-    credits: p.credits,
-    eur: prices.get(p.id)! / 100,
-    bonusPercent: Math.max(0, Math.floor((p.credits / prices.get(p.id)! / base - 1) * 100 + 1e-6)),
-  }));
+  const config = sellerConfig();
+  const listed = FINANCE_CREDIT_PACKS.filter((p) => prices.has(p.id));
+  if (!listed.length || !config) return closed;
+
+  const missing = missingCustomerFields(customer);
+  // An incomplete identity can still change the rule: a price is only shown if no rule changes it.
+  const rule = missing.length ? config.rules.every((r) => !r.removeRate) && config.rules[0] : ruleFor(config.rules, customer);
+  if (!rule) return missing.length ? { ...closed, missing, open: true } : closed;
+
+  const base = listed[0].credits / prices.get(listed[0].id)!;
+  const packs = listed
+    .map((p) => ({
+      id: p.id,
+      credits: p.credits,
+      eur: amountsFor(rule, prices.get(p.id)!).gross / 100,
+      bonusPercent: Math.max(0, Math.floor((p.credits / prices.get(p.id)! / base - 1) * 100 + 1e-6)),
+    }))
+    .filter((p) => p.eur >= MIN_EUR);
+  if (missing.length) return { packs, missing, open: true, tax: null, sale: null };
+  return {
+    packs,
+    missing,
+    open: packs.length > 0,
+    tax: { regime: rule.regime, rate: rule.rate, mention: rule.mention },
+    sale: (pack) => buildSale(config.seller, rule, customer, prices.get(pack.id)!, pack.credits),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -86,12 +127,13 @@ export async function openCreditCheckout(p: {
   companyId: string;
   userId: string;
   pack: EuroPack;
+  sale: Sale;
 }): Promise<{ reference: string; url: string }> {
-  const amount = Math.round(p.pack.eur * 100);
+  const amount = p.sale.gross;
   const inserted = await db.query(
-    `INSERT INTO finance_credit_orders (company_id, pack, credits, amount_cents, currency, created_by)
-     VALUES ($1, $2, $3, $4, 'EUR', $5) RETURNING id`,
-    [p.companyId, p.pack.id, p.pack.credits, amount, p.userId],
+    `INSERT INTO finance_credit_orders (company_id, pack, credits, amount_cents, currency, created_by, sale)
+     VALUES ($1, $2, $3, $4, 'EUR', $5, $6) RETURNING id`,
+    [p.companyId, p.pack.id, p.pack.credits, amount, p.userId, JSON.stringify(p.sale)],
   );
   const orderId: string = inserted.rows[0].id;
   const metadata = { kind: CREDIT_ORDER_KIND, orderId, companyId: p.companyId, pack: p.pack.id };
@@ -200,7 +242,9 @@ export async function settleCreditSession(session: any): Promise<CreditOrderOutc
       return 'review';
     }
     if (!(await creditPurchase(q, order.company_id, order.id, order.credits, order.pack))) return 'unchanged';
-    logger.info({ orderId: order.id, companyId: order.company_id, credits: order.credits }, '[JETONS CARTE] Jetons crédités');
+    // Same transaction: no credits without an invoice, no invoice without credits.
+    const invoice = await issueCreditInvoice(q, order);
+    logger.info({ orderId: order.id, companyId: order.company_id, credits: order.credits, invoice }, '[JETONS CARTE] Jetons crédités, facture émise');
     return 'credited';
   });
 }
@@ -216,26 +260,43 @@ export async function closeCreditSession(session: any, status: 'failed' | 'expir
   return 'unchanged';
 }
 
-// charge.refunded. Only a full refund takes the pack back; a partial one is a commercial
-// gesture and leaves the credits.
+// charge.refunded. Any refund of an invoiced payment gets a credit note of the same amount.
+// Only a full refund takes the pack back; a partial one is a commercial gesture and leaves
+// the credits.
 export async function refundCreditCharge(charge: any): Promise<CreditOrderOutcome> {
   if (!isCreditOrder(charge)) return 'ignored';
-  if (charge.refunded !== true) return 'unchanged';
+  const full = charge.refunded === true;
   return inTransaction<CreditOrderOutcome>(async (q) => {
     const order = await lockOrder(q, charge.metadata.orderId);
     if (!order) return 'ignored';
     const intent = idOf(charge.payment_intent);
     if (order.stripe_payment_intent_id && order.stripe_payment_intent_id !== intent) return 'ignored';
     if (order.status === 'refunded') return 'unchanged';
+    if (!full) {
+      // The payment is not known yet, so there is no invoice to correct: sent again later.
+      if (['pending', 'failed', 'expired'].includes(order.status)) throw new Error(`Remboursement partiel reçu avant le paiement ${order.id} : à renvoyer`);
+      await noteRefund(q, order, charge.amount_refunded);
+      return 'unchanged';
+    }
     // Not credited yet (events out of order), or already taken back by a dispute: the
     // order only changes state, and a late "paid" event will find it closed.
     await setStatus(q, order.id, 'refunded');
-    if (order.status !== 'paid' || !order.company_id) return 'unchanged';
-    const removed = await reversePurchase(q, order.company_id, order.id, order.pack, 'refund');
-    await q.query('UPDATE finance_credit_orders SET reversed_credits = $2 WHERE id = $1', [order.id, removed]);
-    logger.info({ orderId: order.id, removed, credits: order.credits }, '[JETONS CARTE] Pack remboursé, jetons non utilisés retirés');
-    return 'reversed';
+    let outcome: CreditOrderOutcome = 'unchanged';
+    if (order.status === 'paid' && order.company_id) {
+      const removed = await reversePurchase(q, order.company_id, order.id, order.pack, 'refund');
+      await q.query('UPDATE finance_credit_orders SET reversed_credits = $2 WHERE id = $1', [order.id, removed]);
+      logger.info({ orderId: order.id, removed, credits: order.credits }, '[JETONS CARTE] Pack remboursé, jetons non utilisés retirés');
+      outcome = 'reversed';
+    }
+    await noteRefund(q, order, order.amount_cents);
+    return outcome;
   });
+}
+
+async function noteRefund(q: Queryable, order: any, refundedCents: unknown): Promise<void> {
+  if (!Number.isInteger(refundedCents)) throw new Error(`Montant remboursé illisible pour la commande ${order.id}`);
+  const note = await issueRefundNote(q, order, refundedCents as number);
+  if (note) logger.info({ orderId: order.id, note }, '[JETONS CARTE] Avoir émis');
 }
 
 // charge.dispute.*: the money leaves the account when the dispute opens and comes back if

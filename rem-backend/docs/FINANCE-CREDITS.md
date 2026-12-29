@@ -54,8 +54,9 @@ Les packs contiennent les mêmes jetons qu'en RDC. **Aucun prix en euros n'est �
 
 - Un pack absent de l'objet n'est pas vendu.
 - Une seule entrée invalide (pack inconnu, montant hors de 0,50 à 10 000 €, plus de deux décimales) ferme tout l'achat par carte et inscrit une erreur dans les journaux.
-- L'achat est aussi fermé si `STRIPE_SECRET_KEY` ou `STRIPE_WEBHOOK_SECRET` manque.
+- L'achat est aussi fermé si `STRIPE_SECRET_KEY` ou `STRIPE_WEBHOOK_SECRET` manque, si `FINANCE_INVOICE_SELLER` est absent ou invalide, ou si aucune de ses règles ne s'applique au client (voir « Factures des achats par carte »).
 - Achat fermé : `packs: []`, `paymentEnabled: false`, aucun prix envoyé ni affiché, et le checkout répond `503` `CARD_NOT_AVAILABLE`.
+- Le prix de la grille comprend la TVA. Ce que le client paie dépend du régime configuré : l'API envoie le montant réellement dû.
 - Le bonus affiché est calculé sur les prix en euros, par rapport au plus petit pack en vente.
 
 ## Coût des actions REM Finance
@@ -121,7 +122,7 @@ Corps : `{"erpCompanyId", "idempotencyKey"}`
 
 ## Achat par carte (euros)
 
-1. `POST /api/billing/finance-credits/checkout` `{pack}` (administrateur). Le serveur enregistre la commande dans `finance_credit_orders` (entreprise, pack, jetons, montant, devise), puis ouvre une session Stripe Checkout `mode: payment`, par carte, en euros. Le prix est envoyé en `price_data` : aucun produit n'est à créer dans Stripe. Seul l'identifiant du pack vient du navigateur.
+1. `POST /api/billing/finance-credits/checkout` `{pack}` (administrateur). Le serveur enregistre la commande dans `finance_credit_orders` (entreprise, pack, jetons, montant, devise, et tout le contenu de la future facture), puis ouvre une session Stripe Checkout `mode: payment`, par carte, en euros. Le prix est envoyé en `price_data` : aucun produit n'est à créer dans Stripe. Seul l'identifiant du pack vient du navigateur.
 2. Retour : `/billing?tab=finance&card=success|cancelled&order=…`. **La page de retour ne crédite rien** ; elle interroge `GET /api/billing/finance-credits/orders/:id` (limité à l'entreprise de l'utilisateur) jusqu'à la confirmation.
 3. Le webhook signé crédite, seulement si `payment_status = paid`, une seule fois par commande (ligne verrouillée, référence unique dans le journal), et seulement si le montant, la devise, le pack et l'entreprise sont ceux de la commande enregistrée. Sinon la commande passe à `review`, rien n'est crédité et une erreur est inscrite : **un paiement `review` se règle à la main**.
 
@@ -139,14 +140,85 @@ Un paiement de jetons ne touche jamais à l'abonnement, et un événement d'abon
 ### Remboursements et litiges
 
 - **Remboursement total** (fait dans Stripe) : les jetons non utilisés de ce pack sont retirés, une seule fois (ligne `reversal`). Les jetons les plus anciens sont réputés dépensés les premiers. Le solde ne devient jamais négatif : les jetons déjà dépensés sont perdus pour REM.
-- **Remboursement partiel** : aucun jeton n'est retiré ; à corriger à la main si besoin.
+- **Remboursement partiel** : aucun jeton n'est retiré ; un avoir du montant remboursé est émis.
 - **Remboursement reçu avant le paiement** : le paiement qui arrive ensuite ne crédite rien.
 - **Litige ouvert ou perdu** : les jetons non utilisés sont retirés ; **litige gagné** : ils sont rendus. L'état est relu chez Stripe. Les simples demandes d'information (`warning_*`) ne changent rien.
 - La validité de 12 mois déjà prolongée par un achat remboursé n'est pas raccourcie.
 
-### Limite connue
+## Factures des achats par carte
 
-Aucune facture (TVA ou Peppol) n'est émise pour un achat de jetons.
+Le vendeur est l'**éditeur de REM**, pas l'entreprise cliente. Ces factures ont leurs propres tables (`finance_invoices`, `finance_invoice_counters`) et n'entrent ni dans les ventes, ni dans les compteurs, ni dans le registre des avoirs des clients. Code : `src/services/financeInvoices.service.ts`.
+
+- **Émission** : dans la transaction qui crédite les jetons. Pas de jetons sans facture, pas de facture sans jetons.
+- **Numéros** : `RF-000001` (factures) et `RFA-000001` (avoirs), deux suites sans trou. Une transaction annulée rend son numéro.
+- **Contenu figé** à la commande, avant le paiement : vendeur, client, ligne, régime, montants. Un changement de réglage entre la commande et le paiement ne change pas la facture.
+- **Avoir** : un remboursement Stripe, total ou partiel, émet un avoir du montant remboursé. Stripe envoie le cumul remboursé : un événement répété ou en désordre ne compte jamais deux fois, et la somme des avoirs d'un achat entièrement remboursé est exactement la facture.
+- **Litige** : n'émet pas d'avoir à lui seul.
+- **Entreprise supprimée** : les factures restent, avec l'identité figée du client.
+- **À traiter à la main** : une commande `review` (aucune facture), et un remboursement que Stripe annule après coup (l'avoir reste émis).
+
+### Vendeur et TVA : `FINANCE_INVOICE_SELLER`
+
+Le code ne décide pas du droit : l'identité du vendeur et le régime de TVA viennent **uniquement** de cette variable, à faire valider par le comptable. Exemple à remplir (les textes entre `<` et `>` sont refusés s'ils restent tels quels) :
+
+```json
+{
+  "name": "<dénomination légale>",
+  "address": "<rue et numéro>",
+  "postalCode": "<facultatif>",
+  "city": "<ville>",
+  "country": "CD",
+  "rccm": "<n° RCCM>",
+  "nif": "<n° impôt>",
+  "idNat": "<facultatif>",
+  "email": "<facultatif>",
+  "timeZone": "Europe/Brussels",
+  "taxRules": [
+    { "customerCountry": "BE", "customerHasVatNumber": true, "regime": "reverse_charge",
+      "customerPays": "listed_price_without_vat", "listedPriceVatRate": 21, "mention": "<mention légale>" },
+    { "regime": "none", "customerPays": "listed_price", "mention": "<mention légale>" }
+  ]
+}
+```
+
+Autres champs : `enterpriseNumber`, `vatNumber`, `phone`. Il faut au moins un numéro parmi `rccm`, `nif`, `enterpriseNumber`, `vatNumber`. Un champ inconnu rend la variable invalide.
+
+La **première** règle qui convient au client s'applique ; aucune règle : rien ne lui est vendu.
+
+| Champ d'une règle | Valeurs |
+|---|---|
+| `customerCountry` | `BE`, `CD` ou `ZZ` (autre pays) ; absent : tous |
+| `customerHasVatNumber` | `true` ou `false`, selon le n° de TVA de l'identité légale ; absent : tous |
+| `regime` | `vat`, `reverse_charge` (exige `customerHasVatNumber: true`), `none` |
+| `rate` | taux, pour `vat` seulement ; exige `vatNumber` du vendeur |
+| `customerPays` | sans TVA seulement, obligatoire (tableau suivant) |
+| `mention` | obligatoire sans TVA, imprimée telle quelle |
+
+Ce que paie le client, pour un prix de grille P (la grille comprend la TVA) :
+
+| Régime | Le client paie | Facture |
+|---|---|---|
+| `vat`, taux t | P | HT = P / (1 + t), TVA = P − HT |
+| sans TVA, `listed_price` | P | total P, aucune TVA, mention |
+| sans TVA, `listed_price_without_vat` et `listedPriceVatRate` t | P / (1 + t) | total P / (1 + t), aucune TVA, mention |
+
+Le n° de TVA pris en compte est le n° belge de l'identité légale. Pour un client `ZZ`, REM n'enregistre qu'un « n° fiscal », qui ne compte pas comme n° de TVA. Aucun numéro n'est vérifié en ligne (VIES).
+
+### Identité du client
+
+Elle vient de « Identité légale et TVA ». Si elle est incomplète, le checkout répond `409` `IDENTITY_INCOMPLETE` avec les champs manquants, avant d'ouvrir le paiement, et la page des jetons ouvre le formulaire. `GET /api/billing/finance-credits` renvoie `missingIdentity` et `tax` (`regime`, `rate`, `mention`). Tant que l'identité manque et que le prix en dépend, aucun prix n'est envoyé.
+
+### Consultation
+
+Administrateur seulement, limité à son entreprise :
+
+- `GET /api/billing/finance-credits/invoices` : factures, chacune avec ses avoirs ;
+- `GET /api/billing/finance-credits/invoices/:id` : le document, facture ou avoir.
+
+### Pas encore fait
+
+- **E-mail** : la facture n'est pas envoyée, elle est disponible sur la page des jetons.
+- **Peppol** : aucun envoi. Déjà enregistrés sous forme structurée : identité, adresse, pays, n° d'entreprise et de TVA des deux parties, ligne, régime, taux, base, TVA, total, devise, dates, numéro, et facture d'origine d'un avoir. Manqueraient notamment les identifiants Peppol des deux parties et les codes de catégorie et d'exonération de TVA.
 
 ## Relier une organisation créée dans REM Finance
 
@@ -156,6 +228,7 @@ Une organisation ouverte directement dans REM Finance n'a pas d'entreprise ERP, 
 
 - `finance_credit_ledger` : journal en ajout seul (`welcome`, `purchase`, `consume`, `refund`, `expire`, `adjust`, `reversal`), `reference` unique.
 - `finance_credit_orders` : commandes par carte (`pending`, `paid`, `failed`, `expired`, `review`, `refunded`, `disputed`). Conservées si l'entreprise est supprimée.
+- `finance_invoices`, `finance_invoice_counters` : factures et avoirs de l'éditeur. Jamais modifiés ; conservés si l'entreprise est supprimée (`company_id` devient NULL).
 - `companies.finance_credits` est toujours égal à la somme du journal de l'entreprise : les deux sont écrits dans la même instruction ou la même transaction. `companies.finance_credits_expire_at` porte l'expiration.
 - Vérification : `SELECT c.id, c.finance_credits, COALESCE(SUM(l.delta), 0) FROM companies c LEFT JOIN finance_credit_ledger l ON l.company_id = c.id GROUP BY c.id HAVING c.finance_credits <> COALESCE(SUM(l.delta), 0);` doit être vide.
 
@@ -165,6 +238,7 @@ Une organisation ouverte directement dans REM Finance n'a pas d'entreprise ERP, 
 |---|---|---|
 | `FINANCE_METER_SECRET` | ERP (Vercel + Render) **et** REM Finance (`foa-api`) | Secret partagé, au moins 32 caractères (par exemple `openssl rand -hex 32`). Différent de `JWT_SECRET` et de `ERP_SSO_SECRET`. |
 | `FINANCE_PACK_PRICES_EUR_TTC` | ERP (Vercel + Render) | Prix des packs en euros, TVA comprise. Absent : pas d'achat par carte. |
+| `FINANCE_INVOICE_SELLER` | ERP (Vercel + Render) | Vendeur et règles de TVA des factures de jetons (JSON). Absent ou invalide : pas d'achat par carte. |
 | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | ERP | Déjà utilisées par l'abonnement. |
 | `ERP_SSO_SECRET` | ERP et REM Finance | Déjà utilisée ; signe aussi la liaison. |
 | `FRONTEND_URL`, `FINANCE_URL` | ERP | Déjà en place ; bases des liens. |
@@ -175,9 +249,9 @@ Sur le point de terminaison existant `/api/webhooks/stripe`, en plus de ceux de 
 
 ## Ordre de mise en production
 
-1. Appliquer `migrations/002_finance_credits.sql` sur la base de production, **après la 004** (additive et rejouable).
+1. Appliquer `migrations/002_finance_credits.sql` sur la base de production, **après la 004** (la 005 est déjà en place ; l'ordre entre elles est sans importance) (additive et rejouable).
 2. Déployer le backend ERP, puis le frontend ERP.
-3. Ajouter les événements Stripe, puis définir `FINANCE_PACK_PRICES_EUR_TTC`, et vérifier un achat.
+3. Ajouter les événements Stripe, puis définir `FINANCE_INVOICE_SELLER` (validé par le comptable) et `FINANCE_PACK_PRICES_EUR_TTC`, et vérifier un achat, sa facture, et son avoir après remboursement.
 4. **Seulement ensuite**, définir `FINANCE_METER_SECRET` sur l'ERP et sur `foa-api`. Dans l'ordre inverse, une entreprise belge reliée épuiserait ses jetons de bienvenue sans pouvoir en acheter.
 5. Déployer REM Finance.
 6. En dernier, quand la liaison a été vérifiée : `ERP_LINK_REQUIRED=true` sur REM Finance.

@@ -8,7 +8,13 @@ import {
   sendRenewalReminders,
   startFlexpaieTrial,
 } from '../controllers/flexpaie.controller';
-import { financeCreditOrder, financeCreditsCheckout, financeCreditsOverview } from '../controllers/financeCredits.controller';
+import {
+  financeCreditInvoice,
+  financeCreditInvoices,
+  financeCreditOrder,
+  financeCreditsCheckout,
+  financeCreditsOverview,
+} from '../controllers/financeCredits.controller';
 
 const router = Router();
 
@@ -22,6 +28,8 @@ router.get('/flexpaie/payments/:reference', requireAuth, flexpaiePaymentStatus);
 router.get('/finance-credits', requireAuth, financeCreditsOverview);
 router.post('/finance-credits/checkout', requireAuth, financeCreditsCheckout);
 router.get('/finance-credits/orders/:id', requireAuth, financeCreditOrder);
+router.get('/finance-credits/invoices', requireAuth, financeCreditInvoices);
+router.get('/finance-credits/invoices/:id', requireAuth, financeCreditInvoice);
 // Scheduler only, no user session: POST with X-Cron-Secret (any scheduler),
 // GET with Authorization: Bearer <CRON_SECRET> (Vercel Cron, see vercel.json).
 router.post('/flexpaie/reminders', sendRenewalReminders);

@@ -2,14 +2,16 @@
 // migration on a real Postgres engine. By default PGlite (one connection); for true
 // row-lock concurrency, a local server:
 //   CREDITS_TEST_DATABASE_URL='postgres://user:pass@127.0.0.1:5432/postgres' npx jest finance-credits-card
+import { once } from 'events';
 import { readFileSync } from 'fs';
 import path from 'path';
 import request from 'supertest';
-import express from 'express';
+import type { Server } from 'http';
 import jwt from 'jsonwebtoken';
 import { Pool } from 'pg';
 import Stripe from 'stripe';
 import { startPg } from './helpers/pglite';
+import { LEGAL_COLUMNS } from '../src/services/companyLegal.service';
 
 let mockDb: { query: (t: string, p?: any[]) => Promise<any>; connect: () => Promise<any> };
 jest.mock('../src/config/db', () => ({
@@ -27,7 +29,12 @@ const USER = '33333333-3333-4333-8333-333333333333';
 // Test amounts only, unrelated to any real price.
 const PRICES = { mini: 7.5, pro: 30 };
 
-let app: express.Express;
+// A fictional seller: the real one, and its VAT regime, only exist in the configuration.
+const SELLER = { name: 'Éditeur Test SARL', address: 'Rue Test 1', city: 'Testville', country: 'CD', rccm: 'CD/TST/RCCM/00-0', nif: 'A0000000T', vatNumber: 'BE0123456749', timeZone: 'Europe/Brussels' };
+const VAT21 = { regime: 'vat', rate: 21 };
+const seller = (taxRules: any[] = [VAT21], extra: object = {}) => (process.env.FINANCE_INVOICE_SELLER = JSON.stringify({ ...SELLER, ...extra, taxRules }));
+
+let app: Server;
 let stop: () => Promise<unknown> | unknown;
 let createSession: jest.SpyInstance;
 let subscriptions: jest.SpyInstance;
@@ -49,6 +56,9 @@ beforeAll(async () => {
       plan_type varchar DEFAULT 'entrée', chosen_plan varchar, is_premium boolean DEFAULT false,
       stripe_subscription_id varchar, trial_ends_at timestamp,
       billing_provider varchar(20), paid_until timestamptz, renewal_reminder_sent varchar(20));
+    ${LEGAL_COLUMNS.filter((c) => c !== 'legal_country')
+      .map((c) => `ALTER TABLE companies ADD COLUMN ${c} ${c === 'vat_liable' ? 'boolean' : c === 'prices_include_vat' ? 'boolean NOT NULL DEFAULT true' : c === 'vat_rate' ? 'numeric(5, 2)' : 'varchar(250)'};`)
+      .join('\n')}
     CREATE TABLE users (id uuid PRIMARY KEY);
     CREATE TABLE subscription_payments (company_id uuid, status varchar, months smallint NOT NULL);`;
   const migration = read('migrations/002_finance_credits.sql');
@@ -83,16 +93,23 @@ beforeAll(async () => {
   await sql(`INSERT INTO users VALUES ('${USER}')`);
 
   /* eslint-disable @typescript-eslint/no-var-requires */
-  app = require('../src/app').default;
+  // One server on 127.0.0.1: by default supertest opens one per request on every address, and
+  // another program already listening on 127.0.0.1 at that port would get the request.
+  app = require('../src/app').default.listen(0, '127.0.0.1');
+  await once(app, 'listening');
   const { stripe } = require('../src/config/stripe');
   createSession = jest.spyOn(stripe.checkout.sessions, 'create');
   subscriptions = jest.spyOn(stripe.subscriptions, 'retrieve');
   jest.spyOn(stripe.disputes, 'retrieve').mockImplementation(async () => structuredClone(dispute));
 }, 60_000);
-afterAll(() => stop());
+afterAll(async () => {
+  app.close();
+  await stop();
+});
 
 beforeEach(async () => {
   process.env.FINANCE_PACK_PRICES_EUR_TTC = JSON.stringify(PRICES);
+  seller();
   sessions = [];
   const { stripe } = require('../src/config/stripe');
   jest.spyOn(stripe.disputes, 'retrieve').mockImplementation(async () => structuredClone(dispute));
@@ -115,12 +132,22 @@ beforeEach(async () => {
     sessions.push(session);
     return session;
   });
+  await sql('DELETE FROM finance_invoices WHERE invoice_id IS NOT NULL');
+  await sql('DELETE FROM finance_invoices');
+  await sql('DELETE FROM finance_invoice_counters');
   await sql('DELETE FROM finance_credit_orders');
   await sql('DELETE FROM companies');
   await sql(`INSERT INTO companies (id, country, currency, plan_type, is_premium, stripe_subscription_id, billing_provider)
              VALUES ('${A}', 'Belgique', 'EUR', 'standard', true, 'sub_a', 'stripe'), ('${B}', 'België', 'USD', 'entrée', false, NULL, NULL)`);
+  await identity(A, { legal_name: 'Client A SRL', legal_bce: '0417.497.106', legal_vat_number: 'BE0417497106', vat_liable: true });
+  await identity(B, { legal_name: 'Client B', legal_bce: '0123.456.749', vat_liable: false });
 });
 
+const identity = async (id: string, values: Record<string, unknown>) => {
+  const all: Record<string, unknown> = { legal_country: 'BE', legal_address: 'Rue du Client 2', legal_postal_code: '1000', legal_city: 'Bruxelles', ...values };
+  const keys = Object.keys(all);
+  await sql(`UPDATE companies SET ${keys.map((k, i) => `${k} = $${i + 2}`).join(', ')} WHERE id = $1`, [id, ...Object.values(all)]);
+};
 const bearer = (companyId = A, role = 'ADMIN') => `Bearer ${jwt.sign({ id: USER, companyId, role }, process.env.JWT_SECRET as string)}`;
 const overview = (companyId = A) => request(app).get('/api/billing/finance-credits').set('Authorization', bearer(companyId));
 const checkout = (body: object, companyId = A, role = 'ADMIN') =>
@@ -176,6 +203,14 @@ afterEach(async () => {
   const bad = await sql(`SELECT c.id FROM companies c LEFT JOIN finance_credit_ledger l ON l.company_id = c.id
                           GROUP BY c.id HAVING c.finance_credits <> COALESCE(SUM(l.delta), 0)`);
   expect(bad.rows).toEqual([]);
+  // Numbers follow one another without a gap, and every credited order has its invoice.
+  for (const kind of ['invoice', 'credit_note']) {
+    const numbers = (await sql('SELECT sequence FROM finance_invoices WHERE kind = $1 ORDER BY sequence', [kind])).rows.map((r: any) => Number(r.sequence));
+    expect(numbers).toEqual(numbers.map((_: number, i: number) => i + 1));
+  }
+  const without = await sql(`SELECT o.id FROM finance_credit_orders o LEFT JOIN finance_invoices f ON f.order_id = o.id AND f.kind = 'invoice'
+                              WHERE o.status IN ('paid', 'disputed') AND f.id IS NULL`);
+  expect(without.rows).toEqual([]);
   // And no credit event ever asks Stripe about a subscription.
   expect(subscriptions).not.toHaveBeenCalled();
 });
@@ -470,5 +505,240 @@ describe('remboursement et litige', () => {
     await completed(o.session);
     expect((await disputed(o, 'needs_response')).status).toBe(200);
     expect(await balance()).toBe(20);
+  });
+});
+
+const documents = async (orderId?: string) =>
+  (await sql(`SELECT * FROM finance_invoices WHERE $1::uuid IS NULL OR order_id = $1::uuid ORDER BY kind DESC, sequence`, [orderId ?? null])).rows;
+const cents = (d: any) => [d.net_cents, d.vat_cents, d.gross_cents].map(Number);
+const invoices = (companyId = A, role = 'ADMIN', id = '') =>
+  request(app).get(`/api/billing/finance-credits/invoices${id && `/${id}`}`).set('Authorization', bearer(companyId, role));
+
+describe('facture : configuration du vendeur', () => {
+  const REVERSE = { customerHasVatNumber: true, regime: 'reverse_charge', customerPays: 'listed_price_without_vat', listedPriceVatRate: 21, mention: 'Autoliquidation (test)' };
+  const NONE = { regime: 'none', customerPays: 'listed_price', mention: 'Sans TVA (test)' };
+
+  it.each([
+    ['absente', () => { delete process.env.FINANCE_INVOICE_SELLER; }],
+    ['JSON illisible', () => { process.env.FINANCE_INVOICE_SELLER = '{'; }],
+    ['nom manquant', () => seller([VAT21], { name: '' })],
+    ['exemple de la documentation non rempli', () => seller([VAT21], { name: '<dénomination>' })],
+    ['champ inconnu', () => seller([VAT21], { vat: 'x' })],
+    ['aucun numéro d’identification', () => seller([NONE], { rccm: '', nif: '', vatNumber: '' })],
+    ['TVA sans numéro de TVA du vendeur', () => seller([VAT21], { vatNumber: '' })],
+    ['numéro de TVA belge faux', () => seller([VAT21], { vatNumber: 'BE0123456789' })],
+    ['TVA sans taux', () => seller([{ regime: 'vat' }])],
+    ['TVA à 0 %', () => seller([{ regime: 'vat', rate: 0 }])],
+    ['sans règle', () => seller([])],
+    ['régime inconnu', () => seller([{ regime: 'exempt' }])],
+    ['sans TVA, sans mention', () => seller([{ ...NONE, mention: '' }])],
+    ['sans TVA, sans dire ce que paie le client', () => seller([{ regime: 'none', mention: 'x' }])],
+    ['prix sans TVA, sans le taux à retirer', () => seller([{ ...NONE, customerPays: 'listed_price_without_vat' }])],
+    ['autoliquidation pour un client sans numéro de TVA', () => seller([{ ...REVERSE, customerHasVatNumber: undefined }])],
+    ['fuseau inconnu', () => seller([VAT21], { timeZone: 'Mars/Base' })],
+    ['aucune règle pour ce client', () => seller([{ ...VAT21, customerCountry: 'ZZ' }])],
+  ])('%s : achat fermé, aucun prix', async (_name, configure) => {
+    configure();
+    expect((await overview()).body).toMatchObject({ paymentEnabled: false, packs: [], tax: null, missingIdentity: [] });
+    const buy = await checkout({ pack: 'mini' });
+    expect([buy.status, buy.body.code]).toEqual([503, 'CARD_NOT_AVAILABLE']);
+    expect(createSession).not.toHaveBeenCalled();
+  });
+
+  it('TVA : le client paie le prix de la grille, la TVA en est extraite', async () => {
+    expect((await overview()).body.tax).toEqual({ regime: 'vat', rate: '21.00', mention: '' });
+    const o = await bought('mini');
+    const [doc] = await documents(o.id);
+    expect(doc).toMatchObject({ number: 'RF-000001', regime: 'vat', vat_rate: '21.00' });
+    expect(cents(doc)).toEqual([620, 130, 750]);
+  });
+
+  it('autoliquidation : assujetti sans TVA et prix diminué, l’autre client selon sa règle', async () => {
+    seller([REVERSE, NONE], { vatNumber: '' });
+    const a = await overview(A);
+    expect(a.body.packs.map((p: any) => p.eur)).toEqual([6.2, 24.79]);
+    expect(a.body.tax).toMatchObject({ regime: 'reverse_charge', rate: null });
+    expect((await overview(B)).body.packs.map((p: any) => p.eur)).toEqual([7.5, 30]);
+    const oa = await bought('mini', A);
+    expect(oa.session.amount_total).toBe(620);
+    const ob = await bought('mini', B);
+    expect(ob.session.amount_total).toBe(750);
+    const [da] = await documents(oa.id), [db] = await documents(ob.id);
+    expect([da.regime, da.mention, da.vat_rate, ...cents(da)]).toEqual(['reverse_charge', 'Autoliquidation (test)', null, 620, 0, 620]);
+    expect([db.regime, db.mention, db.vat_rate, ...cents(db)]).toEqual(['none', 'Sans TVA (test)', null, 750, 0, 750]);
+    const shown = (await invoices(A, 'ADMIN', da.id)).body.data;
+    expect(shown).toMatchObject({ vat_liable: false, vat_mention: 'Autoliquidation (test)', totals: { vat: '0.00', gross: '6.20', breakdown: [] } });
+  });
+
+  // Net and VAT worked out by hand from the gross: net = round(gross / 1.21).
+  it.each([
+    ['decouverte', 9.9, 818, 172], ['mini', 19.9, 1645, 345], ['essentiel', 49, 4050, 850],
+    ['pro', 99, 8182, 1718], ['business', 249, 20579, 4321], ['entreprise', 495, 40909, 8591],
+  ])('montants au centime : %s', async (pack, price, net, vat) => {
+    process.env.FINANCE_PACK_PRICES_EUR_TTC = JSON.stringify({ [pack]: price });
+    const o = await bought(pack);
+    expect(o.session.amount_total).toBe(net + vat);
+    expect(cents((await documents(o.id))[0])).toEqual([net, vat, net + vat]);
+  });
+
+  it('la base refuse une TVA sans numéro du vendeur', async () => {
+    const o = await bought('mini');
+    await expect(sql(`UPDATE finance_invoices SET seller = seller - 'vat_number' WHERE order_id = $1`, [o.id])).rejects.toThrow(/check/i);
+  });
+});
+
+describe('facture : identité du client', () => {
+  it('incomplète : demandée avant le paiement, champs manquants indiqués', async () => {
+    await identity(A, { legal_address: null, legal_vat_number: null });
+    const o = await overview();
+    expect(o.body).toMatchObject({ paymentEnabled: true, missingIdentity: ['legal_address', 'legal_vat_number'], tax: null });
+    expect(o.body.packs[0].eur).toBe(7.5);
+    const buy = await checkout({ pack: 'mini' });
+    expect([buy.status, buy.body.code, buy.body.missing]).toEqual([409, 'IDENTITY_INCOMPLETE', ['legal_address', 'legal_vat_number']]);
+    expect(createSession).not.toHaveBeenCalled();
+    expect((await sql('SELECT 1 FROM finance_credit_orders')).rows).toEqual([]);
+  });
+
+  it('incomplète, et le prix en dépend : aucun prix affiché', async () => {
+    seller([{ customerHasVatNumber: true, regime: 'reverse_charge', customerPays: 'listed_price_without_vat', listedPriceVatRate: 21, mention: 'x' }, VAT21]);
+    await identity(A, { legal_vat_number: null });
+    expect((await overview()).body).toMatchObject({ paymentEnabled: true, packs: [], missingIdentity: ['legal_vat_number'] });
+  });
+
+  it('ce qui ne sert qu’à ses propres factures n’est pas exigé', async () => {
+    await identity(A, { vat_rate: null });
+    expect((await overview()).body.missingIdentity).toEqual([]);
+  });
+
+  it('figée à la commande : ni le client ni la configuration ne changent la facture ensuite', async () => {
+    const o = await ordered('mini');
+    await identity(A, { legal_name: 'Autre nom' });
+    delete process.env.FINANCE_INVOICE_SELLER;
+    delete process.env.FINANCE_PACK_PRICES_EUR_TTC;
+    await completed(o.session);
+    const [doc] = await documents(o.id);
+    expect(doc.customer).toMatchObject({ name: 'Client A SRL', vat_number: 'BE0417497106', bce: '0417.497.106', city: 'Bruxelles' });
+    expect(doc.seller).toMatchObject({ name: 'Éditeur Test SARL', vat_number: 'BE0123456749' });
+    expect(cents(doc)).toEqual([620, 130, 750]);
+  });
+});
+
+describe('facture : numérotation', () => {
+  it('même paiement reçu dix fois en même temps : une facture, un numéro', async () => {
+    const o = await ordered('mini');
+    await Promise.all(Array.from({ length: 10 }, () => completed(o.session)));
+    expect((await documents()).map((d: any) => d.number)).toEqual(['RF-000001']);
+    expect((await sql('SELECT last_number FROM finance_invoice_counters')).rows).toEqual([{ last_number: 1 }]);
+  });
+
+  it('douze paiements simultanés de deux entreprises : douze numéros qui se suivent', async () => {
+    const orders = [];
+    for (let i = 0; i < 12; i++) orders.push(await ordered('mini', i % 2 ? A : B));
+    const all = await Promise.all(orders.map((o) => completed(o.session)));
+    expect(all.map((r) => r.status)).toEqual(Array(12).fill(200));
+    expect(await documents()).toHaveLength(12); // sequence without gap: checked after each test
+  });
+
+  it('échec pendant l’émission : ni jetons, ni numéro perdu ; Stripe renvoie et tout passe', async () => {
+    const o = await ordered('mini');
+    await sql(`ALTER TABLE finance_invoices ADD CONSTRAINT test_break CHECK (gross_cents <> 750)`);
+    try {
+      expect((await completed(o.session)).status).toBe(500);
+    } finally {
+      await sql('ALTER TABLE finance_invoices DROP CONSTRAINT test_break');
+    }
+    expect([await balance(), (await order(o.id)).status]).toEqual([20, 'pending']);
+    expect((await sql('SELECT * FROM finance_invoice_counters')).rows).toEqual([]);
+    await completed(o.session);
+    expect((await documents()).map((d: any) => d.number)).toEqual(['RF-000001']);
+    expect(await balance()).toBe(125);
+  });
+
+  it('pas de facture sans jetons : refusé, à vérifier, remboursé avant le paiement', async () => {
+    const review = await ordered('mini');
+    await completed({ ...review.session, amount_total: 1 });
+    const early = await ordered('mini');
+    await refunded(early);
+    await completed(early.session);
+    const failed = await ordered('mini');
+    await post('checkout.session.async_payment_failed', { ...failed.session, payment_status: 'unpaid' });
+    expect(await documents()).toEqual([]);
+  });
+});
+
+describe('avoir', () => {
+  it('remboursement total : un seul avoir, du montant exact', async () => {
+    const o = await bought('mini');
+    await Promise.all([refunded(o), refunded(o), refunded(o)]);
+    const [invoice, note, ...rest] = await documents(o.id);
+    expect(rest).toEqual([]);
+    expect(note).toMatchObject({ kind: 'credit_note', number: 'RFA-000001', invoice_id: invoice.id, reason: 'Remboursement total', seller: invoice.seller, customer: invoice.customer });
+    expect(cents(note)).toEqual(cents(invoice));
+  });
+
+  it('remboursements partiels : cumul de Stripe, doublons et désordre ; la somme fait la facture', async () => {
+    const o = await bought('mini');
+    for (const total of [100, 100, 333, 200]) await refunded(o, { refunded: false, amount_refunded: total });
+    expect([await balance(), (await order(o.id)).status]).toEqual([125, 'paid']);
+    await refunded(o);
+    const [invoice, ...notes] = await documents(o.id);
+    expect(notes.map((n: any) => n.gross_cents)).toEqual([100, 233, 417]);
+    expect(notes.map((n: any) => n.reason)).toEqual(Array(3).fill('Remboursement partiel'));
+    expect([0, 1, 2].map((i) => notes.reduce((t: number, n: any) => t + cents(n)[i], 0))).toEqual(cents(invoice));
+    expect(await balance()).toBe(20);
+  });
+
+  it('remboursement partiel avant le paiement : à renvoyer, puis avoir', async () => {
+    const o = await ordered('mini');
+    const partial = { refunded: false, amount_refunded: 100 };
+    expect((await refunded(o, partial)).status).toBe(500);
+    await completed(o.session);
+    expect((await refunded(o, partial)).status).toBe(200);
+    expect((await documents(o.id)).map((d: any) => d.gross_cents)).toEqual([750, 100]);
+  });
+
+  it('un litige seul n’émet pas d’avoir ; un remboursement ensuite, oui', async () => {
+    const o = await bought('mini');
+    await disputed(o, 'needs_response');
+    await disputed(o, 'lost');
+    expect(await documents(o.id)).toHaveLength(1);
+    await refunded(o);
+    expect((await documents(o.id)).map((d: any) => d.kind)).toEqual(['invoice', 'credit_note']);
+  });
+});
+
+describe('consultation des factures', () => {
+  it('administrateur seulement, et seulement ses factures', async () => {
+    const a = await bought('mini', A);
+    await bought('pro', B);
+    await refunded(a);
+    const list = (await invoices(A)).body.data;
+    expect(list).toEqual([{
+      id: expect.any(String), number: 'RF-000001', date: expect.stringMatching(/^\d{4}-\d\d-\d\d$/), currency: 'EUR', gross: '7.50', credits: 105,
+      creditNotes: [expect.objectContaining({ number: 'RFA-000001', gross: '7.50' })],
+    }]);
+    const doc = await invoices(A, 'ADMIN', list[0].id);
+    expect(doc.body.data).toMatchObject({
+      invoice_number: 'RF-000001', issued: true, vat_liable: true, reference: a.id, credit_note: null,
+      totals: { net: '6.20', vat: '1.30', gross: '7.50', breakdown: [{ rate: '21.00', net: '6.20', vat: '1.30', gross: '7.50' }] },
+      lines: [expect.objectContaining({ description: 'REM Finance : pack de 105 jetons', quantity: 1 })],
+    });
+    expect(doc.body.data.issuer.time_zone).toBeUndefined();
+    const note = await invoices(A, 'ADMIN', list[0].creditNotes[0].id);
+    expect(note.body.data.credit_note).toMatchObject({ invoice_number: 'RF-000001', reason: 'Remboursement total' });
+
+    expect((await invoices(B, 'ADMIN', list[0].id)).status).toBe(404);
+    expect((await invoices(A, 'ADMIN', 'pas-un-uuid')).status).toBe(404);
+    for (const id of ['', list[0].id]) expect((await invoices(A, 'STAFF', id)).status).toBe(403);
+    expect((await request(app).get('/api/billing/finance-credits/invoices')).status).toBe(401);
+  });
+
+  it('entreprise supprimée : facture gardée et complète, avoir encore possible', async () => {
+    const o = await bought('mini');
+    await sql('DELETE FROM companies WHERE id = $1', [A]);
+    await refunded(o);
+    const docs = await documents(o.id);
+    expect(docs.map((d: any) => [d.kind, d.company_id, d.customer.name])).toEqual([['invoice', null, 'Client A SRL'], ['credit_note', null, 'Client A SRL']]);
+    await expect(sql('DELETE FROM finance_credit_orders WHERE id = $1', [o.id])).rejects.toThrow();
   });
 });

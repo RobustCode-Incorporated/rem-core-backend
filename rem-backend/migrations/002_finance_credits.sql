@@ -72,6 +72,9 @@ CREATE TABLE IF NOT EXISTS finance_credit_orders (
   stripe_session_id         varchar(255) UNIQUE,
   stripe_payment_intent_id  varchar(255) UNIQUE,
   reversed_credits          integer NOT NULL DEFAULT 0 CHECK (reversed_credits >= 0),
+  -- What the invoice will say (seller, customer, VAT, amounts), frozen before the payment:
+  -- the customer is invoiced for what it accepted, even if a setting changes meanwhile.
+  sale                      jsonb NOT NULL,
   created_by                uuid REFERENCES users(id) ON DELETE SET NULL,
   created_at                timestamptz NOT NULL DEFAULT now(),
   updated_at                timestamptz NOT NULL DEFAULT now(),
@@ -79,5 +82,48 @@ CREATE TABLE IF NOT EXISTS finance_credit_orders (
 );
 CREATE INDEX IF NOT EXISTS finance_credit_orders_company_idx
   ON finance_credit_orders (company_id, created_at DESC);
+
+-- Invoices and credit notes of REM's publisher for these purchases. Apart from the
+-- customers' own invoices (documents, credit_notes, their counters and their revenue).
+-- Written in the transaction that grants or takes back the credits, never changed after.
+-- Kept when the customer deletes its company: company_id becomes NULL, the frozen
+-- identities stay. An order that was invoiced cannot be deleted.
+CREATE TABLE IF NOT EXISTS finance_invoices (
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  kind         varchar(12) NOT NULL CHECK (kind IN ('invoice', 'credit_note')),
+  sequence     integer NOT NULL CHECK (sequence > 0),
+  number       varchar(20) NOT NULL UNIQUE,
+  order_id     uuid NOT NULL REFERENCES finance_credit_orders(id) ON DELETE RESTRICT,
+  company_id   uuid REFERENCES companies(id) ON DELETE SET NULL,
+  invoice_id   uuid REFERENCES finance_invoices(id) ON DELETE RESTRICT, -- invoice a credit note corrects
+  issue_date   date NOT NULL,
+  issued_at    timestamptz NOT NULL,
+  description  text NOT NULL,
+  currency     char(3) NOT NULL,
+  regime       varchar(16) NOT NULL CHECK (regime IN ('vat', 'reverse_charge', 'none')),
+  vat_rate     numeric(5, 2),
+  mention      text NOT NULL,
+  net_cents    integer NOT NULL CHECK (net_cents >= 0),
+  vat_cents    integer NOT NULL CHECK (vat_cents >= 0),
+  gross_cents  integer NOT NULL CHECK (gross_cents > 0),
+  seller       jsonb NOT NULL,
+  customer     jsonb NOT NULL,
+  reason       varchar(200),
+  UNIQUE (kind, sequence),
+  CHECK (net_cents + vat_cents = gross_cents),
+  CHECK ((kind = 'credit_note') = (invoice_id IS NOT NULL)),
+  -- VAT is never charged without a rate and a seller VAT number, nor under another regime.
+  CHECK (CASE WHEN regime = 'vat' THEN vat_rate IS NOT NULL AND COALESCE(seller->>'vat_number', '') <> ''
+              ELSE vat_rate IS NULL AND vat_cents = 0 AND mention <> '' END)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS finance_invoices_one_per_order_idx ON finance_invoices (order_id) WHERE kind = 'invoice';
+CREATE INDEX IF NOT EXISTS finance_invoices_company_idx ON finance_invoices (company_id, sequence DESC);
+CREATE INDEX IF NOT EXISTS finance_invoices_invoice_idx ON finance_invoices (invoice_id);
+
+-- The publisher's own numbers, one row per kind of document.
+CREATE TABLE IF NOT EXISTS finance_invoice_counters (
+  kind         varchar(12) PRIMARY KEY CHECK (kind IN ('invoice', 'credit_note')),
+  last_number  integer NOT NULL
+);
 
 COMMIT;

@@ -6,6 +6,7 @@
 // statements (/* fc:… */). Transactions take a global lock from BEGIN to
 // COMMIT/ROLLBACK, like the row lock (SELECT … FOR UPDATE) taken in Postgres,
 // and ROLLBACK restores the state as it was at BEGIN.
+import { once } from 'events';
 import request from 'supertest';
 import express from 'express';
 import jwt from 'jsonwebtoken';
@@ -22,11 +23,15 @@ jest.mock('../src/config/db', () => ({
 const mockedQuery = jest.mocked(db.query);
 const mockedConnect = jest.mocked(db.connect);
 
-const app = express();
-app.use(express.json());
-app.use('/api/internal/finance-credits', internalFinanceCreditsRouter);
-app.use('/api/billing', billingRouter);
-app.use('/api/auth', authRouter);
+const api = express();
+api.use(express.json());
+api.use('/api/internal/finance-credits', internalFinanceCreditsRouter);
+api.use('/api/billing', billingRouter);
+api.use('/api/auth', authRouter);
+// One server on 127.0.0.1: see finance-credits-card.test.ts.
+const app = api.listen(0, '127.0.0.1');
+beforeAll(() => app.listening || once(app, 'listening'));
+afterAll(() => void app.close());
 
 const METER = 'meter-secret-for-tests-0123456789abcdef';
 const SSO = 'erp-sso-test-secret-of-at-least-32-characters';
@@ -141,7 +146,7 @@ async function fakeQuery(sql: string, p: any[] = []): Promise<any> {
   }
 
   // Statements outside the service.
-  if (sql.startsWith('SELECT country, currency, legal_country FROM companies')) return one(c ? [{ country: c.country, currency: c.currency }] : []);
+  if (sql.startsWith('SELECT country, currency, legal_country')) return one(c ? [{ country: c.country, currency: c.currency }] : []);
   if (sql.includes('FROM users u JOIN companies c')) {
     const company = companies.get(p[1]);
     return one(company ? [{ id: p[0], email: 'a@b.cd', first_name: 'Awa', last_name: 'Diop', role: handoffRole, company_id: p[1], company_name: company.name, country: company.country, currency: company.currency }] : []);

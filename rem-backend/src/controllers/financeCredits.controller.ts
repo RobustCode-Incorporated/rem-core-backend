@@ -1,7 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { createHash, timingSafeEqual } from 'crypto';
 import { createLogger } from '../config/logger';
-import { db } from '../config/db';
 import { FlexCurrency, flexpaieConfig, formatAmount } from '../services/flexpaie.service';
 import {
   CREDIT_VALIDITY_MONTHS,
@@ -16,7 +15,8 @@ import {
   packPrice,
   refund,
 } from '../services/financeCredits.service';
-import { creditOrderStatus, euroPacks, openCreditCheckout } from '../services/financeCreditOrders.service';
+import { creditOrderStatus, euroOffer, openCreditCheckout } from '../services/financeCreditOrders.service';
+import { CustomerRow, getCreditInvoice, listCreditInvoices, loadCustomer } from '../services/financeInvoices.service';
 import { PHONE_ERROR, paymentMethodFrom, startFlexpaiePayment } from './flexpaie.controller';
 
 const logger = createLogger();
@@ -147,8 +147,9 @@ export const financeCreditsOverview = async (req: Request, res: Response): Promi
       res.status(404).json({ error: 'Entreprise introuvable.' });
       return;
     }
-    // Euro companies pay by card (Stripe); without configured prices no pack and no price is sent.
-    const euro = status.market === 'EUR' ? euroPacks() : null;
+    // Euro companies pay by card (Stripe); while it is closed no pack and no price is sent.
+    const customer = status.market === 'EUR' ? await loadCustomer(companyId) : null;
+    const euro = customer && euroOffer(customer);
     res.json({
       metered: status.metered,
       balance: status.balance,
@@ -157,9 +158,12 @@ export const financeCreditsOverview = async (req: Request, res: Response): Promi
       paymentProvider: euro ? 'stripe' : 'flexpaie',
       welcomeCredits: WELCOME_CREDITS,
       validityMonths: CREDIT_VALIDITY_MONTHS,
-      packs: euro ?? FINANCE_CREDIT_PACKS,
+      packs: euro ? euro.packs : FINANCE_CREDIT_PACKS,
+      // Card only: VAT applied to this company, and what its legal identity still lacks.
+      tax: euro ? euro.tax : null,
+      missingIdentity: euro ? euro.missing : [],
       canPurchase: role === 'ADMIN',
-      paymentEnabled: euro ? euro.length > 0 : Boolean(flexpaieConfig()),
+      paymentEnabled: euro ? euro.open : Boolean(flexpaieConfig()),
       history: status.metered ? await history(companyId, 20) : [],
     });
   } catch (error) {
@@ -172,19 +176,28 @@ const CARD_UNAVAILABLE = "L'achat de jetons par carte n'est pas encore ouvert. C
 
 // A euro company buys by card. The body only names a pack: the price and the number of
 // credits come from the server.
-async function cardCheckout(res: Response, companyId: string, userId: string, body: any): Promise<void> {
-  const packs = euroPacks();
-  if (!packs.length) {
+async function cardCheckout(res: Response, companyId: string, userId: string, customer: CustomerRow, body: any): Promise<void> {
+  const offer = euroOffer(customer);
+  if (!offer.open) {
     res.status(503).json({ code: 'CARD_NOT_AVAILABLE', error: CARD_UNAVAILABLE });
     return;
   }
-  const pack = packs.find((p) => p.id === body?.pack);
+  // Asked before the payment: an invoice is never issued with an incomplete customer.
+  if (!offer.sale) {
+    res.status(409).json({
+      code: 'IDENTITY_INCOMPLETE',
+      missing: offer.missing,
+      error: "Complétez l'identité légale de votre entreprise dans les paramètres : elle figure sur la facture.",
+    });
+    return;
+  }
+  const pack = offer.packs.find((p) => p.id === body?.pack);
   if (!pack) {
     res.status(400).json({ error: 'Pack inconnu.' });
     return;
   }
   try {
-    const { reference, url } = await openCreditCheckout({ companyId, userId, pack });
+    const { reference, url } = await openCreditCheckout({ companyId, userId, pack, sale: offer.sale(pack) });
     res.status(201).json({ reference, method: 'card', url });
   } catch (error) {
     logger.error(error, '[JETONS CARTE] Page de paiement impossible');
@@ -209,6 +222,40 @@ export const financeCreditOrder = async (req: Request, res: Response): Promise<v
   }
 };
 
+// Invoices of the publisher for this company's card purchases. Administrators only.
+const adminOnly = (req: Request, res: Response): string | null => {
+  const { companyId, role } = session(req);
+  if (role === 'ADMIN') return companyId;
+  res.status(403).json({ error: "Seul l'administrateur peut consulter ces factures." });
+  return null;
+};
+
+// GET /api/billing/finance-credits/invoices
+export const financeCreditInvoices = async (req: Request, res: Response): Promise<void> => {
+  const companyId = adminOnly(req, res);
+  if (!companyId) return;
+  try {
+    res.json({ data: await listCreditInvoices(companyId) });
+  } catch (error) {
+    logger.error(error, '[JETONS CARTE] Factures illisibles');
+    res.status(500).json({ error: 'Erreur serveur.' });
+  }
+};
+
+// GET /api/billing/finance-credits/invoices/:id (invoice or credit note)
+export const financeCreditInvoice = async (req: Request, res: Response): Promise<void> => {
+  const companyId = adminOnly(req, res);
+  if (!companyId) return;
+  try {
+    const data = await getCreditInvoice(companyId, req.params.id);
+    if (data) res.json({ data });
+    else res.status(404).json({ error: 'Facture introuvable.' });
+  } catch (error) {
+    logger.error(error, '[JETONS CARTE] Facture illisible');
+    res.status(500).json({ error: 'Erreur serveur.' });
+  }
+};
+
 // POST /api/billing/finance-credits/checkout
 //   DRC: { pack, currency, method, phone? } through FlexPaie; euros: { pack } by card.
 export const financeCreditsCheckout = async (req: Request, res: Response): Promise<void> => {
@@ -218,19 +265,20 @@ export const financeCreditsCheckout = async (req: Request, res: Response): Promi
     return;
   }
   let market: ReturnType<typeof creditMarket>;
+  let company: CustomerRow | null;
   try {
-    const company = await db.query('SELECT country, currency, legal_country FROM companies WHERE id = $1', [companyId]);
-    if (!company.rows[0]) {
+    company = await loadCustomer(companyId);
+    if (!company) {
       res.status(404).json({ error: 'Entreprise introuvable.' });
       return;
     }
-    market = creditMarket(company.rows[0]);
+    market = creditMarket(company);
   } catch (error) {
     logger.error(error, '[FINANCE-CREDITS] Entreprise illisible');
     res.status(500).json({ error: 'Erreur serveur.' });
     return;
   }
-  if (market === 'EUR') return cardCheckout(res, companyId, userId, req.body);
+  if (market === 'EUR') return cardCheckout(res, companyId, userId, company, req.body);
   if (market === null) {
     res.status(400).json({ error: "Pour votre entreprise, REM Finance est inclus : il n'y a rien à acheter." });
     return;
