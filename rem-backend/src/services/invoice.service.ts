@@ -2,7 +2,8 @@ import type { PoolClient } from 'pg';
 import { db } from '../config/db';
 import { HttpError } from '../config/transaction';
 import { LEGAL_COLUMNS, LegalSettings, exemptionMention, missingLegalFields } from './companyLegal.service';
-import { VatResult, computeVat, currencyDecimals, fromMinor, toMinor } from './vat.service';
+import { creditState } from './creditNote.service';
+import { VatResult, computeVat, currencyDecimals, divRound, fromMinor, toMinor } from './vat.service';
 
 type Queryable = Pick<PoolClient, 'query'>;
 
@@ -105,7 +106,7 @@ export async function saveSale(client: Queryable, documentId: string, lines: Sal
   );
 }
 
-const TIME_ZONES: Record<string, string> = { BE: 'Europe/Brussels', CD: 'Africa/Kinshasa' };
+export const TIME_ZONES: Record<string, string> = { BE: 'Europe/Brussels', CD: 'Africa/Kinshasa' };
 
 const DOCUMENT_CURRENCY = `COALESCE(d.currency, (
   SELECT CASE WHEN COUNT(DISTINCT p.currency) = 1 THEN MIN(p.currency) END
@@ -224,12 +225,18 @@ export async function issueIfPossible(...args: Parameters<typeof issueInvoice>):
   }
 }
 
-function issuerOf(c: CompanyRow) {
+export function issuerOf(c: CompanyRow) {
   return {
     country: c.legal_country, name: c.legal_name || c.name, address: c.legal_address, postal_code: c.legal_postal_code,
     city: c.legal_city, phone: c.legal_phone, email: c.legal_email, rccm: c.legal_rccm, nif: c.legal_nif, id_nat: c.legal_id_nat,
     bce: c.legal_bce, vat_number: c.legal_vat_number, register_court: c.legal_register_court, logo_id: c.legal_logo_id,
   };
+}
+
+/** Unit amount shown on a document, with two more decimals than the currency so that quantity × unit can be checked. */
+export function perUnit(amount: string | null, quantity: number, decimals: number): string | null {
+  if (amount === null || !quantity) return null;
+  return fromMinor(divRound(toMinor(amount, decimals + 2), BigInt(quantity)), decimals + 2);
 }
 
 /** Everything the printed document needs. An issued invoice only reads what was frozen. */
@@ -281,11 +288,10 @@ export async function getInvoice(user: { id: string; role: string; companyId: st
     lines: items.map((i) => ({
       id: i.id, description: i.product_name, quantity: i.quantity, unit_price: i.unit_price, total: i.total_price,
       vat_rate: i.vat_rate, net: i.net_amount, vat: i.vat_amount, gross: i.gross_amount,
-      unit_net: i.net_amount === null || !i.quantity
-        ? null
-        // Two more decimals than the currency, so that quantity × unit price can be checked.
-        : fromMinor((2n * toMinor(i.net_amount, decimals + 2) + BigInt(i.quantity)) / (2n * BigInt(i.quantity)), decimals + 2),
+      unit_net: perUnit(i.net_amount, i.quantity, decimals),
     })),
+    // Screens only: the printed invoice never changes.
+    credit: issued ? await creditState(user, d) : null,
     // Reserved for a DGI-approved device. Always empty today: this is not a "facture normalisée".
     fiscal_device: d.fiscal_device_data || null,
   };

@@ -11,7 +11,7 @@ jest.mock('../src/config/db', () => {
 
 const A = '11111111-1111-4111-8111-111111111111';
 const B = '22222222-2222-4222-8222-222222222222';
-const TABLES = ['companies', 'users', 'resellers', 'clients', 'products', 'documents', 'document_items', 'reseller_stocks'];
+const TABLES = ['companies', 'users', 'resellers', 'clients', 'products', 'documents', 'document_items', 'credit_notes', 'reseller_stocks'];
 let app: any;
 let cancel: jest.SpyInstance;
 
@@ -28,6 +28,8 @@ beforeAll(async () => {
       client_id uuid REFERENCES clients ON DELETE RESTRICT, reseller_id uuid REFERENCES resellers ON DELETE SET NULL);
     CREATE TABLE document_items (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), document_id uuid REFERENCES documents ON DELETE CASCADE,
       product_id uuid REFERENCES products ON DELETE RESTRICT);
+    CREATE TABLE credit_notes (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid REFERENCES companies ON DELETE CASCADE,
+      document_id uuid REFERENCES documents ON DELETE RESTRICT);
     CREATE TABLE reseller_stocks (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), reseller_id uuid REFERENCES users, product_id uuid REFERENCES products);
   `);
   app = require('../src/app').default;
@@ -46,6 +48,7 @@ beforeEach(async () => {
     const product = (await mockPg.query('INSERT INTO products (company_id) VALUES ($1) RETURNING id', [id])).rows[0].id;
     const doc = (await mockPg.query('INSERT INTO documents (company_id, client_id, reseller_id) VALUES ($1, $2, $3) RETURNING id', [id, client, user])).rows[0].id;
     await mockPg.query('INSERT INTO document_items (document_id, product_id) VALUES ($1, $2)', [doc, product]);
+    await mockPg.query('INSERT INTO credit_notes (company_id, document_id) VALUES ($1, $2)', [id, doc]);
     await mockPg.query('INSERT INTO reseller_stocks (reseller_id, product_id) VALUES ($1, $2)', [user, product]);
   }
 });

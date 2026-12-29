@@ -7,6 +7,8 @@ import {
   SaleLine, canBeInvoiced, documentCurrencySql, getInvoice, issueIfPossible, issueInvoice, loadCompany, loadProductLine, priceSale, saveSale,
 } from '../services/invoice.service';
 
+import { CREDITS_JOIN, NET_AMOUNT, createCreditNote, parseCreditNote } from '../services/creditNote.service';
+
 const logger = createLogger();
 
 /**
@@ -246,22 +248,39 @@ export const updateDocumentStatus = async (req: Request, res: Response): Promise
   }
 
   try {
-    const invoiceNumber = await withTransaction(async (client) => {
-      const docQuery = `SELECT type, status, reseller_id, invoice_number FROM documents WHERE id = $1 AND company_id = $2 FOR UPDATE`;
+    const result = await withTransaction(async (client) => {
+      const docQuery = `SELECT type, status, reseller_id, invoice_number, to_char(invoice_date, 'DD/MM/YYYY') AS invoice_day FROM documents WHERE id = $1 AND company_id = $2 FOR UPDATE`;
       const docRes = await client.query(docQuery, [id, companyId]);
 
       if (docRes.rows.length === 0) throw new HttpError(404, 'Document introuvable.');
 
-      const { type, status: oldStatus, reseller_id: resellerId, invoice_number: invoiced } = docRes.rows[0];
+      const { type, status: oldStatus, reseller_id: resellerId, invoice_number: invoiced, invoice_day: invoiceDay } = docRes.rows[0];
 
       if (oldStatus === newStatus) throw new HttpError(400, 'Même statut demandé.');
-      // An issued invoice is only paid or cancelled; it keeps its number either way.
+      // An issued invoice can only be paid, or corrected by a credit note.
       if (invoiced && (oldStatus === 'CANCELLED' || !['PAID', 'CANCELLED'].includes(newStatus))) {
         throw new HttpError(409, 'Une facture émise ne peut plus revenir en arrière.');
       }
 
-      const itemsQuery = `SELECT product_id, quantity FROM document_items WHERE document_id = $1 ORDER BY product_id`;
+      // "Cancelling" an issued invoice issues a credit note for all that is left of it, and puts the goods
+      // back in stock as this route always did. The invoice itself does not change, not even its status.
+      if (invoiced && newStatus === 'CANCELLED') {
+        const input = parseCreditNote({
+          mode: 'full', restock: oldStatus === 'PAID',
+          reason: text(req.body.reason, 500) ?? `Annulation de la facture ${invoiced} du ${invoiceDay}`,
+        });
+        const note = await createCreditNote(client, user, id, input);
+        return { invoiceNumber: invoiced, creditNoteId: note.id, creditNoteNumber: note.number };
+      }
+
+      // What was credited before the payment is neither delivered nor due.
+      const itemsQuery = `
+        SELECT di.product_id, (di.quantity - COALESCE((SELECT SUM(ci.quantity) FROM credit_note_items ci WHERE ci.document_item_id = di.id), 0))::int AS quantity
+          FROM document_items di WHERE di.document_id = $1 ORDER BY di.product_id`;
       const itemsRes = await client.query(itemsQuery, [id]);
+      if (invoiced && !itemsRes.rows.some((i) => i.quantity > 0)) {
+        throw new HttpError(409, 'Cette facture est entièrement créditée : rien ne reste à payer.', 'ALREADY_CREDITED');
+      }
 
       if (oldStatus === 'DRAFT' && newStatus === 'PAID') {
         if (type === 'RESTOCK_REQUEST') {
@@ -310,11 +329,11 @@ export const updateDocumentStatus = async (req: Request, res: Response): Promise
       }
 
       await client.query(`UPDATE documents SET status = $1, updated_at = NOW() WHERE id = $2 AND company_id = $3`, [newStatus, id, companyId]);
-      if (newStatus !== 'PAID' || !canBeInvoiced(type)) return invoiced ?? null;
-      return (await issueIfPossible(client, companyId, id)).invoiceNumber ?? null;
+      if (newStatus !== 'PAID' || !canBeInvoiced(type)) return { invoiceNumber: invoiced ?? null };
+      return { invoiceNumber: (await issueIfPossible(client, companyId, id)).invoiceNumber ?? null };
     });
 
-    res.status(200).json({ success: true, message: "Document mis à jour avec succès", invoiceNumber });
+    res.status(200).json({ success: true, message: "Document mis à jour avec succès", ...result });
   } catch (error) {
     logger.error(error, '[REM STATUS ERROR]');
     sendError(res, error, 'Erreur lors du changement de statut.');
@@ -331,18 +350,30 @@ export const syncOfflineDocument = async (req: Request, res: Response): Promise<
   try {
     await withTransaction(async (client) => {
       const lines = Array.isArray(items) ? items : [];
+      // An issued invoice is frozen: the phone can only report its payment. It is never cancelled or reopened from here.
+      const known = (await client.query(
+        `SELECT d.status, d.invoice_number, ${NET_AMOUNT} AS due, cr.credited FROM documents d ${CREDITS_JOIN}
+          WHERE d.id = $1 AND d.company_id = $2 FOR UPDATE OF d`, [id, companyId])).rows[0];
+      if (known?.invoice_number) {
+        if (status === 'CANCELLED' && known.status !== 'CANCELLED') {
+          throw new HttpError(409, "Une facture émise ne s'annule pas : émettez un avoir.", 'CREDIT_NOTE_REQUIRED');
+        }
+        if (status === 'PAID' && ['DRAFT', 'SENT'].includes(known.status)) {
+          if (Number(known.credited) > 0 && Number(known.due) === 0) throw new HttpError(409, 'Cette facture est entièrement créditée.', 'ALREADY_CREDITED');
+          await client.query("UPDATE documents SET status = 'PAID', updated_at = NOW() WHERE id = $1", [id]);
+        }
+        return;
+      }
+
       // The id comes from the phone: it must never reach a document of another company.
       const synced = await client.query(`
         INSERT INTO documents (id, company_id, type, number, status, total_amount, created_at, updated_at)
         VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())
-        ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, updated_at = NOW(),
-          total_amount = CASE WHEN documents.invoice_number IS NULL THEN EXCLUDED.total_amount ELSE documents.total_amount END
-        WHERE documents.company_id = EXCLUDED.company_id
-        RETURNING invoice_number;
+        ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, updated_at = NOW(), total_amount = EXCLUDED.total_amount
+        WHERE documents.company_id = EXCLUDED.company_id AND documents.invoice_number IS NULL
+        RETURNING id;
       `, [id, companyId, type, number, status, Number(totalAmount)]);
       if (!synced.rows.length) throw new HttpError(409, 'Document non synchronisable.');
-      // An issued invoice is frozen: only its status follows the phone.
-      if (synced.rows[0].invoice_number) return;
 
       // The phone resends the whole document: tax data computed earlier no longer applies.
       await client.query(
@@ -418,13 +449,17 @@ export const getSalesDocuments = async (req: Request, res: Response): Promise<vo
       paramIndex++;
     }
 
+    // total_amount is what the sale is worth after its credit notes, so that every screen that sums it is right;
+    // original_amount is the amount of the document itself.
     const dataQuery = `
-      SELECT d.id, d.number, d.invoice_number, d.type, d.status, d.total_amount, ${documentCurrencySql} AS currency, d.created_at, 
+      SELECT d.id, d.number, d.invoice_number, d.type, d.status, ${NET_AMOUNT} AS total_amount,
+             d.total_amount AS original_amount, cr.credited AS credited_amount, cr.notes AS credit_notes, ${documentCurrencySql} AS currency, d.created_at, 
              c.name as client_name, r.name as reseller_name, r.deposit_name as depot_name
       FROM documents d
       JOIN companies co ON co.id = d.company_id
       LEFT JOIN clients c ON d.client_id = c.id
       LEFT JOIN public.resellers r ON d.reseller_id = r.id
+      ${CREDITS_JOIN}
       ${queryConditions} 
       ORDER BY d.created_at DESC 
       LIMIT $${paramIndex} OFFSET $${paramIndex + 1};

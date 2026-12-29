@@ -13,6 +13,7 @@ import analyticsRoutes from './routes/analytics.routes';
 import { routeRouter } from './routes/route.routes';
 import { billingRouter } from './routes/billing.routes';
 import { companyRouter } from './routes/company.routes';
+import { CREDITS_JOIN, NET_AMOUNT } from './services/creditNote.service';
 import { parseRate } from './services/companyLegal.service';
 import { flexpaieWebhook } from './controllers/flexpaie.controller';
 
@@ -121,7 +122,8 @@ app.get('/api/sales', requireAuth, async (req: Request, res: Response): Promise<
 
   try {
     const result = await db.query(
-      'SELECT id, client_id, type, number, status, total_amount, created_at FROM documents WHERE company_id = $1 ORDER BY created_at DESC', 
+      `SELECT d.id, d.client_id, d.type, d.number, d.status, ${NET_AMOUNT} AS total_amount, d.created_at
+         FROM documents d ${CREDITS_JOIN} WHERE d.company_id = $1 ORDER BY d.created_at DESC`,
       [companyId]
     );
     res.status(200).json(result.rows);
