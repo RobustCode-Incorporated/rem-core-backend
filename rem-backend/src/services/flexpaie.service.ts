@@ -135,8 +135,12 @@ export async function requestPayment(config: FlexpaieConfig, req: PaymentRequest
     body.decline_url = req.declineUrl || '';
   }
   const data = await call(config, '/api/rest/v1/paymentService', { method: 'POST', body: JSON.stringify(body) });
+  // Neither accepted nor refused: the customer may still receive the request, so it is not a refusal.
+  if (data?.code === undefined || data?.code === null || (String(data.code) === '0' && !data.orderNumber)) {
+    throw new Error('FlexPaie : réponse incomplète à la demande de paiement');
+  }
   return {
-    code: String(data.code ?? '1'),
+    code: String(data.code),
     message: String(data.message ?? ''),
     orderNumber: data.orderNumber ? String(data.orderNumber) : undefined,
     url: data.url ? String(data.url) : undefined,

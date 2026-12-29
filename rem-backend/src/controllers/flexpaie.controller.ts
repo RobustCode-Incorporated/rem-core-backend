@@ -2,6 +2,8 @@ import { Request, Response } from 'express';
 import { randomBytes, timingSafeEqual } from 'crypto';
 import { waitUntil } from '@vercel/functions';
 import { createLogger } from '../config/logger';
+import { afterCheckoutError, settleForgottenPayments } from '../services/flexpaiePending.service';
+import { purgeIdempotency } from '../services/idempotency.service';
 import { db } from '../config/db';
 import {
   ALLOWED_MONTHS,
@@ -58,6 +60,7 @@ async function trialEligible(companyId: string): Promise<boolean> {
 export const billingOverview = async (req: Request, res: Response): Promise<void> => {
   const { companyId } = session(req);
   try {
+    if (flexpaieConfig()) await settleForgottenPayments(companyId, verifyAndSettle);
     await refreshFlexpaieAccess(companyId);
     const c = await db.query(
       `SELECT country, currency, plan_type, chosen_plan, is_premium, billing_provider,
@@ -209,21 +212,32 @@ export const flexpaieCheckout = async (req: Request, res: Response): Promise<voi
     res.status(201).json({ reference, method, amount, currency, url: method === 'card' ? answer.url : undefined });
   } catch (error) {
     logger.error(error, '[FLEXPAIE] Demande de paiement impossible');
-    res.status(502).json({ error: 'FlexPaie est injoignable pour le moment. Réessayez dans un instant.' });
+    const answer = await afterCheckoutError(companyId, error);
+    res.status(answer.status).json(answer.body);
   }
 };
 
 // Asks FlexPaie for the real state of a payment and applies it once.
 // Returns the payment's status after the check.
-export async function verifyAndSettle(reference: string): Promise<string> {
+// callbackOrder: order number given by a callback, for a payment whose request got no answer. It is only a
+// clue: it is used when FlexPaie itself confirms that this order carries our reference.
+export async function verifyAndSettle(reference: string, callbackOrder?: string): Promise<string> {
   const config = flexpaieConfig();
   const found = await db.query('SELECT * FROM subscription_payments WHERE reference = $1', [reference]);
   const payment = found.rows[0];
   if (!payment) return 'unknown';
-  if (payment.status !== 'pending' || !payment.order_number || !config) return payment.status;
+  const orderNumber: string | undefined = payment.order_number || callbackOrder;
+  if (payment.status !== 'pending' || !orderNumber || !config) return payment.status;
 
-  const tx = await checkTransaction(config, payment.order_number);
+  const tx = await checkTransaction(config, orderNumber);
   if (!tx.found) return 'pending';
+  if (!payment.order_number) {
+    if (tx.reference !== payment.reference) {
+      logger.error({ reference }, '[FLEXPAIE] Callback ignoré : ce numéro de commande appartient à un autre paiement');
+      return 'pending';
+    }
+    await db.query('UPDATE subscription_payments SET order_number = $2 WHERE reference = $1 AND order_number IS NULL', [reference, orderNumber]);
+  }
   const status = STATUS_BY_CODE[tx.status || ''] || 'pending';
   if (status === 'pending') return 'pending';
 
@@ -311,13 +325,14 @@ export const flexpaieWebhook = async (req: Request, res: Response): Promise<void
     }
   }
   const reference = typeof req.body?.reference === 'string' ? req.body.reference : '';
+  const order = /^[\w-]{1,80}$/.test(String(req.body?.orderNumber ?? '')) ? String(req.body.orderNumber) : undefined;
   res.status(200).json({ received: true });
   if (!reference) return;
   // The check runs after the 200. On Vercel a function can be frozen once the
   // response is sent: waitUntil keeps it alive until the check is done
   // (outside Vercel it does nothing and the promise simply runs on).
   waitUntil(
-    verifyAndSettle(reference)
+    verifyAndSettle(reference, order)
       .then((status) => logger.info({ reference, status }, '[FLEXPAIE] Callback traité'))
       .catch((error) => logger.error(error, '[FLEXPAIE] Callback : vérification impossible')),
   );
@@ -359,6 +374,7 @@ export const cronRenewalReminders = async (req: Request, res: Response): Promise
 };
 
 async function runRenewalReminders(res: Response): Promise<void> {
+  await purgeIdempotency().catch((error) => logger.error(error, '[MAINTENANCE] Purge impossible'));
   try {
     const due = await db.query(
       `WITH ends AS (
@@ -400,7 +416,7 @@ async function sendReminderEmail(to: string, firstName: string | null, companyNa
   const key = process.env.RESEND_API_KEY;
   const from = process.env.BILLING_FROM_EMAIL;
   const when = daysLeft === 0 ? "aujourd'hui" : `dans ${daysLeft} jours`;
-  const subject = `REM — votre accès ${companyName} se termine ${when}`;
+  const subject = `REM : votre accès ${companyName} se termine ${when}`;
   const text =
     `Bonjour ${firstName || ''},\n\n` +
     `L'accès de ${companyName} à Robust Enterprise Management se termine ${when}.\n` +

@@ -334,7 +334,7 @@ suite('Avoirs sur un vrai PostgreSQL', () => {
     expect(sum((await request(app).get('/api/sales').set('Authorization', admin('rev'))).body)).toBe(250);
     expect(Number((await get('/analytics/products', admin('rev'))).data[0].total_revenue)).toBe(250);
     const perf = (await get(`/sales/resellers/${ids.rev_STAFF}/performance`, admin('rev'))).analytics;
-    expect(perf.financials).toEqual([{ type: 'SALE', status: 'PAID', total_revenue: 250, total_invoices: 2 }]);
+    expect(perf.financials).toEqual([{ type: 'SALE', status: 'PAID', currency: expect.any(String), total_revenue: 250, total_invoices: 2 }]);
     expect(perf.topProducts).toEqual([{ product_name: 'p1', units_sold: 3 }]);
   });
 

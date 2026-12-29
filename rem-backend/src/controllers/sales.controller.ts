@@ -3,6 +3,7 @@ import { db } from '../config/db';
 import { createLogger } from '../config/logger';
 import { randomBytes } from 'crypto';
 import { HttpError, withTransaction } from '../config/transaction';
+import { runOnce } from '../services/idempotency.service';
 import {
   SaleLine, canBeInvoiced, documentCurrencySql, getInvoice, issueIfPossible, issueInvoice, loadCompany, loadProductLine, priceSale, saveSale,
 } from '../services/invoice.service';
@@ -71,7 +72,7 @@ export const processRetailCheckout = async (req: Request, res: Response): Promis
   logger.info({ resellerId: user.id, companyId }, `[REM CAISSE] Début de transaction vente directe au détail.`);
 
   try {
-    const sale = await withTransaction(async (client) => {
+    const { status, body: sale } = await runOnce(req, 'sales.retail-checkout', async (client) => {
       const company = await loadCompany(client, companyId);
 
       // 1. Client existant de cette entreprise (même nom, et même n° fiscal s'il est donné), sinon création
@@ -124,11 +125,11 @@ export const processRetailCheckout = async (req: Request, res: Response): Promis
       const documentId = docRes.rows[0].id as string;
       await saveSale(client, documentId, lines, priced, company);
       const invoice = await issueIfPossible(client, companyId, documentId, customer);
-      return { documentId, totalAmount: priced.total, currency: priced.currency, invoiceNumber: invoice.invoiceNumber ?? null };
+      return { status: 201, body: { documentId, totalAmount: priced.total, currency: priced.currency, invoiceNumber: invoice.invoiceNumber ?? null } };
     });
 
     logger.info({ documentId: sale.documentId }, `[REM CAISSE SUCCESS] Vente au détail encaissée et stock déduit.`);
-    res.status(201).json({ success: true, message: "Vente encaissée avec succès", ...sale });
+    res.status(status).json({ success: true, message: "Vente encaissée avec succès", ...sale });
   } catch (error: any) {
     logger.error(error, `[REM CAISSE ERROR] Échec de la vente au détail.`);
     sendError(res, error, "Erreur lors du traitement de la vente.");
@@ -152,7 +153,7 @@ export const createSalesDocument = async (req: Request, res: Response): Promise<
   }
 
   try {
-    const created = await withTransaction(async (client) => {
+    const { status: httpStatus, body: created } = await runOnce(req, 'sales.documents', async (client) => {
       const company = await loadCompany(client, companyId);
 
       // A customer or reseller of another company does not exist here.
@@ -187,11 +188,14 @@ export const createSalesDocument = async (req: Request, res: Response): Promise<
         for (const line of lines) await updateInventory(client, line.productId, line.quantity, user, companyId);
       }
       const invoice = status === 'PAID' && canBeInvoiced(type) ? await issueIfPossible(client, companyId, docId) : null;
-      return { documentId: docId, totalAmount: Number(priced.total), currency: priced.currency, invoiceNumber: invoice?.invoiceNumber ?? null };
+      return {
+        status: 201,
+        body: { documentId: docId, totalAmount: Number(priced.total), currency: priced.currency, invoiceNumber: invoice?.invoiceNumber ?? null },
+      };
     });
 
     logger.info({ docId: created.documentId }, "[REM SALES SUCCESS] Document créé avec succès au selling_price");
-    res.status(201).json({ message: 'Document enregistré avec succès', ...created });
+    res.status(httpStatus).json({ message: 'Document enregistré avec succès', ...created });
   } catch (error: any) {
     logger.error(error, '[REM SALES ERROR] Échec de la transaction');
     sendError(res, error, 'Erreur lors du calcul ou de la transaction.');
@@ -346,9 +350,10 @@ export const updateDocumentStatus = async (req: Request, res: Response): Promise
 export const syncOfflineDocument = async (req: Request, res: Response): Promise<void> => {
   const { id, type, number, status, totalAmount, items } = req.body;
   const companyId = (req as any).user?.companyId;
+  const done = { status: 201, body: { success: true, message: 'Synchronisé avec succès' } };
 
   try {
-    await withTransaction(async (client) => {
+    const answer = await runOnce(req, 'sales.sync', async (client) => {
       const lines = Array.isArray(items) ? items : [];
       // An issued invoice is frozen: the phone can only report its payment. It is never cancelled or reopened from here.
       const known = (await client.query(
@@ -362,7 +367,7 @@ export const syncOfflineDocument = async (req: Request, res: Response): Promise<
           if (Number(known.credited) > 0 && Number(known.due) === 0) throw new HttpError(409, 'Cette facture est entièrement créditée.', 'ALREADY_CREDITED');
           await client.query("UPDATE documents SET status = 'PAID', updated_at = NOW() WHERE id = $1", [id]);
         }
-        return;
+        return done;
       }
 
       // The id comes from the phone: it must never reach a document of another company.
@@ -387,8 +392,9 @@ export const syncOfflineDocument = async (req: Request, res: Response): Promise<
           VALUES ($1, $2, $3, $4, $5);
         `, [id, item.product_id || item.productId, item.quantity, item.unit_price || item.unitPrice || 0, item.total_price || item.totalPrice || 0]);
       }
-    });
-    res.status(201).json({ success: true, message: 'Synchronisé avec succès' });
+      return done;
+    }, { keyIsDocument: true });
+    res.status(answer.status).json(answer.body);
   } catch (error) {
     logger.error(error, '[REM SYNC ERROR]');
     sendError(res, error, 'Erreur lors de la synchronisation.');

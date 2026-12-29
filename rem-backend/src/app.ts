@@ -15,6 +15,8 @@ import { billingRouter } from './routes/billing.routes';
 import { companyRouter } from './routes/company.routes';
 import { CREDITS_JOIN, NET_AMOUNT } from './services/creditNote.service';
 import { parseRate } from './services/companyLegal.service';
+import { runOnce } from './services/idempotency.service';
+import { HttpError } from './config/transaction';
 import { flexpaieWebhook } from './controllers/flexpaie.controller';
 
 // Import des contrôleurs Stripe
@@ -102,15 +104,24 @@ app.post('/api/products', requireAuth, async (req: Request, res: Response): Prom
     res.status(400).json({ error: 'Taux de TVA invalide.' });
     return;
   }
+  const isNumber = (v: unknown) => v !== '' && v !== null && Number.isFinite(Number(v)) && Number(v) >= 0;
+  if (typeof name !== 'string' || !name.trim() || !isNumber(purchasePrice) || !isNumber(sellingPrice)) {
+    res.status(400).json({ error: 'Indiquez le nom du produit, son prix d’achat et son prix de vente.' });
+    return;
+  }
 
   try {
-    const result = await db.query(
+    const { status, body } = await runOnce(req, 'products', async (client) => ({ status: 201, body: (await client.query(
       `INSERT INTO products (name, purchase_price, selling_price, stock_quantity, min_stock_alert, currency, company_id, vat_rate) 
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
       [name, purchasePrice, sellingPrice, stockQuantity, minStockAlert, currency, company_id, vat]
-    );
-    res.status(201).json(result.rows[0]);
+    )).rows[0] }));
+    res.status(status).json(body);
   } catch (error) {
+    if (error instanceof HttpError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
     logger.error(error, 'Erreur lors de la création du produit');
     res.status(500).json({ error: 'Erreur interne lors de la création.' });
   }

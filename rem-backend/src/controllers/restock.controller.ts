@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { db } from '../config/db';
 import { HttpError, withTransaction } from '../config/transaction';
+import { runOnce } from '../services/idempotency.service';
 import { parseQuantity } from '../services/invoice.service';
 import { createLogger } from '../config/logger';
 
@@ -21,7 +22,7 @@ export const requestRestock = async (req: Request, res: Response): Promise<void>
   }
 
   try {
-    const docId = await withTransaction(async (client) => {
+    const { status, body } = await runOnce(req, 'resellers.restock-request', async (client) => {
       // 1. Création du document de type RESTOCK_REQUEST (Brouillon)
       const docNumber = `RESTOCK-${Date.now().toString().slice(-6)}`;
       const docQuery = `
@@ -63,15 +64,15 @@ export const requestRestock = async (req: Request, res: Response): Promise<void>
         `UPDATE public.documents SET total_amount = $1 WHERE id = $2`,
         [totalDocumentAmount, docId]
       );
-      return docId as string;
+      return { status: 201, body: { success: true, message: "Demande de réapprovisionnement envoyée.", docId } };
     });
-    logger.info({ docId, resellerId: user.id }, '[REM RESTOCK] Demande créée avec succès.');
+    logger.info({ docId: body.docId, resellerId: user.id }, '[REM RESTOCK] Demande créée avec succès.');
 
-    res.status(201).json({ success: true, message: "Demande de réapprovisionnement envoyée.", docId });
+    res.status(status).json(body);
   } catch (error: any) {
     logger.error(error, '[REM RESTOCK ERROR]');
     const known = error instanceof HttpError;
-    res.status(known ? error.status : 500).json({ success: false, error: known ? error.message : "Échec de la création de la demande." });
+    res.status(known ? error.status : 500).json({ success: false, error: known ? error.message : "Échec de la création de la demande.", ...(known && error.code ? { code: error.code } : {}) });
   }
 };
 
