@@ -3,7 +3,7 @@
  *   INVOICE_TEST_DATABASE_URL='postgres://user:pass@127.0.0.1:5432/postgres?sslmode=disable' npx jest drc.integration
  * Each run works in a schema of its own, dropped at the end. Only a local server is accepted.
  */
-import { readFileSync } from 'fs';
+import { readFileSync, readdirSync } from 'fs';
 import path from 'path';
 import jwt from 'jsonwebtoken';
 import request from 'supertest';
@@ -13,6 +13,9 @@ import { FakeFlexpaie } from './helpers/fake-flexpaie';
 const url = process.env.INVOICE_TEST_DATABASE_URL;
 const suite = url ? describe : describe.skip;
 if (url && !['127.0.0.1', 'localhost'].includes(new URL(url).hostname)) throw new Error('Local PostgreSQL only.');
+
+// Each test signs a company up (two password hashes): slow on a busy machine.
+jest.setTimeout(30000);
 
 suite('Parcours RDC sur un vrai PostgreSQL', () => {
   const schema = `drc_test_${process.pid}`;
@@ -61,7 +64,9 @@ suite('Parcours RDC sur un vrai PostgreSQL', () => {
     await sql.query(`CREATE SCHEMA ${schema}; SET search_path TO ${schema}`);
     const read = (f: string) => readFileSync(path.join(__dirname, f), 'utf8').replace(/public\./g, '');
     await sql.query(read('fixtures/base-schema.sql'));
-    for (const f of ['004_legal_invoices', '005_credit_notes', '007_idempotency', '007_idempotency']) await sql.query(read(`../migrations/${f}.sql`));
+    // Every migration after 001 (already in the base schema), including those merged later, then 007 a second time.
+    const files = readdirSync(path.join(__dirname, '../migrations')).filter((f) => /^\d{3}_.*\.sql$/.test(f) && f > '002').sort();
+    for (const f of [...files, '007_idempotency.sql']) await sql.query(read(`../migrations/${f}`));
     const pg = require('pg');
     const query = pg.Client.prototype.query;
     pg.Client.prototype.query = function (text: any, ...rest: any[]) {
