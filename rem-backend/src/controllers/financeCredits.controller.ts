@@ -8,14 +8,15 @@ import {
   FINANCE_CREDIT_PACKS,
   WELCOME_CREDITS,
   consume,
+  creditMarket,
   financeCreditLinks,
   findPack,
   getStatus,
   history,
-  isDrcCompany,
   packPrice,
   refund,
 } from '../services/financeCredits.service';
+import { creditOrderStatus, euroPacks, openCreditCheckout } from '../services/financeCreditOrders.service';
 import { PHONE_ERROR, paymentMethodFrom, startFlexpaiePayment } from './flexpaie.controller';
 
 const logger = createLogger();
@@ -66,7 +67,14 @@ export const internalCreditStatus = async (req: Request, res: Response): Promise
       res.status(404).json({ error: 'UNKNOWN_COMPANY' });
       return;
     }
-    res.json({ metered: status.metered, balance: status.balance, expiresAt: status.expiresAt, ...financeCreditLinks() });
+    res.json({
+      metered: status.metered,
+      balance: status.balance,
+      expiresAt: status.expiresAt,
+      // Euro companies keep reading REM Finance with an empty balance; only paid actions stop.
+      readableWhenExhausted: status.market === 'EUR',
+      ...financeCreditLinks(status.market),
+    });
   } catch (error) {
     logger.error(error, '[FINANCE-CREDITS] Lecture du solde impossible');
     res.status(500).json({ error: 'INTERNAL_ERROR' });
@@ -99,8 +107,8 @@ export const internalConsume = async (req: Request, res: Response): Promise<void
       res.status(400).json({ ok: false, error: 'IDEMPOTENCY_KEY_CONFLICT' });
       return;
     }
-    const balance = 'balance' in result ? result.balance : 0;
-    res.status(402).json({ ok: false, error: 'FINANCE_CREDITS_EXHAUSTED', balance, ...financeCreditLinks() });
+    const { balance, market } = result as { balance: number; market: 'CD' | 'EUR' };
+    res.status(402).json({ ok: false, error: 'FINANCE_CREDITS_EXHAUSTED', balance, ...financeCreditLinks(market) });
   } catch (error) {
     logger.error(error, '[FINANCE-CREDITS] Débit impossible');
     res.status(500).json({ ok: false, error: 'INTERNAL_ERROR' });
@@ -139,16 +147,19 @@ export const financeCreditsOverview = async (req: Request, res: Response): Promi
       res.status(404).json({ error: 'Entreprise introuvable.' });
       return;
     }
+    // Euro companies pay by card (Stripe); without configured prices no pack and no price is sent.
+    const euro = status.market === 'EUR' ? euroPacks() : null;
     res.json({
       metered: status.metered,
       balance: status.balance,
       expiresAt: status.expiresAt,
       currency: status.currency,
+      paymentProvider: euro ? 'stripe' : 'flexpaie',
       welcomeCredits: WELCOME_CREDITS,
       validityMonths: CREDIT_VALIDITY_MONTHS,
-      packs: FINANCE_CREDIT_PACKS,
+      packs: euro ?? FINANCE_CREDIT_PACKS,
       canPurchase: role === 'ADMIN',
-      paymentEnabled: Boolean(flexpaieConfig()),
+      paymentEnabled: euro ? euro.length > 0 : Boolean(flexpaieConfig()),
       history: status.metered ? await history(companyId, 20) : [],
     });
   } catch (error) {
@@ -157,13 +168,74 @@ export const financeCreditsOverview = async (req: Request, res: Response): Promi
   }
 };
 
-// POST /api/billing/finance-credits/checkout { pack, currency, method, phone? }
+const CARD_UNAVAILABLE = "L'achat de jetons par carte n'est pas encore ouvert. Contactez-nous.";
+
+// A euro company buys by card. The body only names a pack: the price and the number of
+// credits come from the server.
+async function cardCheckout(res: Response, companyId: string, userId: string, body: any): Promise<void> {
+  const packs = euroPacks();
+  if (!packs.length) {
+    res.status(503).json({ code: 'CARD_NOT_AVAILABLE', error: CARD_UNAVAILABLE });
+    return;
+  }
+  const pack = packs.find((p) => p.id === body?.pack);
+  if (!pack) {
+    res.status(400).json({ error: 'Pack inconnu.' });
+    return;
+  }
+  try {
+    const { reference, url } = await openCreditCheckout({ companyId, userId, pack });
+    res.status(201).json({ reference, method: 'card', url });
+  } catch (error) {
+    logger.error(error, '[JETONS CARTE] Page de paiement impossible');
+    res.status(502).json({ code: 'CARD_ERROR', error: 'La page de paiement ne peut pas être ouverte pour le moment. Réessayez dans un instant.' });
+  }
+}
+
+// GET /api/billing/finance-credits/orders/:id, polled after a card payment. It only reads
+// the order: credits are granted by Stripe's webhook and nowhere else.
+export const financeCreditOrder = async (req: Request, res: Response): Promise<void> => {
+  const { companyId } = session(req);
+  try {
+    const order = await creditOrderStatus(companyId, req.params.id);
+    if (!order) {
+      res.status(404).json({ error: 'Commande introuvable.' });
+      return;
+    }
+    res.json(order);
+  } catch (error) {
+    logger.error(error, '[JETONS CARTE] Lecture de la commande impossible');
+    res.status(500).json({ error: 'Erreur serveur.' });
+  }
+};
+
+// POST /api/billing/finance-credits/checkout
+//   DRC: { pack, currency, method, phone? } through FlexPaie; euros: { pack } by card.
 export const financeCreditsCheckout = async (req: Request, res: Response): Promise<void> => {
   const { companyId, role, id: userId } = session(req);
   if (role !== 'ADMIN') {
     res.status(403).json({ error: "Seul l'administrateur peut acheter des jetons REM Finance." });
     return;
   }
+  let market: ReturnType<typeof creditMarket>;
+  try {
+    const company = await db.query('SELECT country, currency, legal_country FROM companies WHERE id = $1', [companyId]);
+    if (!company.rows[0]) {
+      res.status(404).json({ error: 'Entreprise introuvable.' });
+      return;
+    }
+    market = creditMarket(company.rows[0]);
+  } catch (error) {
+    logger.error(error, '[FINANCE-CREDITS] Entreprise illisible');
+    res.status(500).json({ error: 'Erreur serveur.' });
+    return;
+  }
+  if (market === 'EUR') return cardCheckout(res, companyId, userId, req.body);
+  if (market === null) {
+    res.status(400).json({ error: "Pour votre entreprise, REM Finance est inclus : il n'y a rien à acheter." });
+    return;
+  }
+
   const config = flexpaieConfig();
   if (!config) {
     res.status(503).json({ error: "Le paiement FlexPaie n'est pas encore activé." });
@@ -183,20 +255,6 @@ export const financeCreditsCheckout = async (req: Request, res: Response): Promi
   }
 
   try {
-    const company = await db.query('SELECT country, currency FROM companies WHERE id = $1', [companyId]);
-    const c = company.rows[0];
-    if (!c) {
-      res.status(404).json({ error: 'Entreprise introuvable.' });
-      return;
-    }
-    if (!isDrcCompany(c)) {
-      res.status(400).json({
-        error:
-          "Les jetons REM Finance ne concernent que les entreprises établies en RDC. Pour votre entreprise, REM Finance est inclus : il n'y a rien à acheter.",
-      });
-      return;
-    }
-
     const started = await startFlexpaiePayment(config, {
       companyId,
       userId,

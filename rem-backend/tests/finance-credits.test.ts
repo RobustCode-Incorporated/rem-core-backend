@@ -1,4 +1,4 @@
-// REM Finance credits: DRC detection, internal metering API (auth, consume,
+// REM Finance credits: who is metered, internal metering API (auth, consume,
 // refund, welcome, expiry), the billing page routes, the FlexPaie settlement of a
 // credit pack and the 402 on the REM Finance handoff.
 //
@@ -14,7 +14,7 @@ import { billingRouter } from '../src/routes/billing.routes';
 import { authRouter } from '../src/routes/auth.routes';
 import { internalFinanceCreditsRouter } from '../src/routes/internalFinanceCredits.routes';
 import { verifyAndSettle } from '../src/controllers/flexpaie.controller';
-import { FINANCE_CREDIT_PACKS, isDrcCompany } from '../src/services/financeCredits.service';
+import { FINANCE_CREDIT_PACKS, creditMarket, isDrcCompany } from '../src/services/financeCredits.service';
 
 jest.mock('../src/config/db', () => ({
   db: { query: jest.fn(), connect: jest.fn(), end: jest.fn() },
@@ -32,6 +32,7 @@ const METER = 'meter-secret-for-tests-0123456789abcdef';
 const SSO = 'erp-sso-test-secret-of-at-least-32-characters';
 const DRC = '11111111-1111-4111-8111-111111111111';
 const BE = '22222222-2222-4222-8222-222222222222';
+const OTHER = '44444444-4444-4444-8444-444444444444';
 const CDF_ONLY = '33333333-3333-4333-8333-333333333333';
 const UNKNOWN = '99999999-9999-4999-8999-999999999999';
 
@@ -60,6 +61,7 @@ let ledger: Map<string, LedgerRow>;
 let payments: Map<string, any>;
 let lockChain: Promise<void>;
 let seq = 0;
+let handoffRole = 'ADMIN';
 
 const clone = () => ({
   companies: new Map([...companies].map(([k, v]) => [k, { ...v }])),
@@ -139,10 +141,10 @@ async function fakeQuery(sql: string, p: any[] = []): Promise<any> {
   }
 
   // Statements outside the service.
-  if (sql.startsWith('SELECT country, currency FROM companies')) return one(c ? [{ country: c.country, currency: c.currency }] : []);
+  if (sql.startsWith('SELECT country, currency, legal_country FROM companies')) return one(c ? [{ country: c.country, currency: c.currency }] : []);
   if (sql.includes('FROM users u JOIN companies c')) {
     const company = companies.get(p[1]);
-    return one(company ? [{ id: p[0], email: 'a@b.cd', first_name: 'Awa', last_name: 'Diop', role: 'ADMIN', company_id: p[1], company_name: company.name, country: company.country, currency: company.currency }] : []);
+    return one(company ? [{ id: p[0], email: 'a@b.cd', first_name: 'Awa', last_name: 'Diop', role: handoffRole, company_id: p[1], company_name: company.name, country: company.country, currency: company.currency }] : []);
   }
   if (sql.includes('INSERT INTO subscription_payments')) {
     const credits = sql.includes("'finance_credits'");
@@ -208,8 +210,10 @@ beforeEach(() => {
   ledger = new Map();
   payments = new Map();
   lockChain = Promise.resolve();
+  handoffRole = 'ADMIN';
   company(DRC, { name: 'Boutique Kin', country: 'RDC', currency: 'USD' });
   company(BE, { name: 'Atelier BXL', country: 'Belgique', currency: 'EUR' });
+  company(OTHER, { name: 'Shop NYC', country: 'United States', currency: 'USD' });
   company(CDF_ONLY, { name: 'Dépôt', country: 'Kinshasa', currency: 'CDF' });
   mockedQuery.mockReset();
   mockedQuery.mockImplementation(fakeQuery as any);
@@ -307,6 +311,7 @@ describe('GET /api/internal/finance-credits/:erpCompanyId', () => {
       metered: true,
       balance: 20,
       expiresAt: expect.any(String),
+      readableWhenExhausted: false,
       billingUrl: 'https://erp.example/billing?tab=finance',
       exhaustedUrl: 'https://erp.example/dashboard?finance=credits_exhausted',
     });
@@ -321,8 +326,18 @@ describe('GET /api/internal/finance-credits/:erpCompanyId', () => {
     expect((await getStatus(CDF_ONLY)).body).toMatchObject({ metered: true, balance: 20 });
   });
 
-  it('entreprise hors RDC : non comptée, aucun jeton offert', async () => {
-    const res = await getStatus(BE);
+  it('entreprise belge : comptée comme en RDC, reste lisible à solde nul, lien direct vers les jetons', async () => {
+    expect((await getStatus(BE)).body).toMatchObject({
+      metered: true,
+      balance: 20,
+      readableWhenExhausted: true,
+      billingUrl: 'https://erp.example/billing?tab=finance',
+      exhaustedUrl: 'https://erp.example/billing?tab=finance&finance=credits_exhausted',
+    });
+  });
+
+  it('entreprise ni en RDC ni en euros : non comptée, aucun jeton offert', async () => {
+    const res = await getStatus(OTHER);
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ metered: false, balance: 0, expiresAt: null });
     expect(ledger.size).toBe(0);
@@ -374,8 +389,8 @@ describe('POST /api/internal/finance-credits/consume', () => {
     expect([...ledger.values()].some((r) => r.kind === 'consume')).toBe(false);
   });
 
-  it('entreprise hors RDC : ok, rien débité, rien écrit', async () => {
-    const res = await consumeReq(body({ erpCompanyId: BE, units: 100 }));
+  it('entreprise non comptée : ok, rien débité, rien écrit', async () => {
+    const res = await consumeReq(body({ erpCompanyId: OTHER, units: 100 }));
     expect(res.body).toEqual({ ok: true, charged: 0, balance: 0, metered: false });
     expect(ledger.size).toBe(0);
   });
@@ -478,7 +493,7 @@ describe('page facturation : jetons REM Finance', () => {
     expect(res.body.history.map((h: any) => [h.kind, h.delta])).toEqual([['consume', -2], ['welcome', 20]]);
   });
 
-  it('checkout : refusé aux non-administrateurs, aux packs/devises invalides et hors RDC', async () => {
+  it('checkout : refusé aux non-administrateurs, aux packs/devises invalides et aux entreprises non comptées', async () => {
     const send = (companyId: string, b: object, role = 'ADMIN') =>
       request(app).post('/api/billing/finance-credits/checkout').set('Authorization', userToken(companyId, role)).send(b);
     expect((await send(DRC, { pack: 'pro', currency: 'USD', method: 'card' }, 'STAFF')).status).toBe(403);
@@ -486,9 +501,11 @@ describe('page facturation : jetons REM Finance', () => {
     expect((await send(DRC, { pack: 'pro', currency: 'EUR', method: 'card' })).status).toBe(400);
     expect((await send(DRC, { pack: 'pro', currency: 'USD', method: 'cash' })).status).toBe(400);
     expect((await send(DRC, { pack: 'pro', currency: 'USD', method: 'mobile', phone: '+32470123456' })).status).toBe(400);
-    const be = await send(BE, { pack: 'pro', currency: 'USD', method: 'card' });
-    expect(be.status).toBe(400);
-    expect(be.body.error).toMatch(/RDC/);
+    const other = await send(OTHER, { pack: 'pro', currency: 'USD', method: 'card' });
+    expect(other.status).toBe(400);
+    expect(other.body.error).toMatch(/inclus/);
+    // A euro company never reaches FlexPaie, even with prices missing.
+    expect((await send(BE, { pack: 'pro', currency: 'USD', method: 'card' })).status).toBe(503);
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(payments.size).toBe(0);
   });
@@ -570,14 +587,51 @@ describe('lien vers REM Finance (handoff)', () => {
     });
   });
 
-  it('jeton signé avec metered: true (RDC) ou metered: false (hors RDC)', async () => {
+  it('jeton signé avec metered: true (RDC, euros) ou metered: false (ailleurs)', async () => {
     process.env.ERP_SSO_SECRET = SSO;
     const drc = await handoff(DRC);
     expect(drc.status).toBe(200);
     const claims = jwt.verify(String(drc.body.url).split('#token=')[1], SSO, { audience: 'rem-finance', issuer: 'rem-erp' }) as any;
     expect(claims.metered).toBe(true);
-    const be = await handoff(BE);
-    const beClaims = jwt.verify(String(be.body.url).split('#token=')[1], SSO, { audience: 'rem-finance', issuer: 'rem-erp' }) as any;
-    expect(beClaims.metered).toBe(false);
+    const claimsOf = async (id: string) =>
+      jwt.verify(String((await handoff(id)).body.url).split('#token=')[1], SSO, { audience: 'rem-finance', issuer: 'rem-erp' }) as any;
+    expect((await claimsOf(BE)).metered).toBe(true);
+    expect((await claimsOf(OTHER)).metered).toBe(false);
   });
+
+  it('une entreprise belge sans jetons entre quand même : elle garde la lecture', async () => {
+    process.env.ERP_SSO_SECRET = SSO;
+    await consumeReq({ erpCompanyId: BE, units: 20, action: 'rapport', idempotencyKey: 'drain-be-1' });
+    expect((await handoff(BE)).status).toBe(200);
+  });
+
+  it('liaison demandée par REM Finance : état rendu dans le jeton, administrateur uniquement', async () => {
+    process.env.ERP_SSO_SECRET = SSO;
+    const link = (linkState: unknown) => handoff(BE).send({ linkState } as object);
+    const res = await link('etat-signe');
+    expect(res.status).toBe(200);
+    const [address, token] = String(res.body.url).split('#token=');
+    expect(address).toMatch(/\/sso\/erp\/link$/);
+    expect((jwt.verify(token, SSO, { audience: 'rem-finance' }) as any).link_state).toBe('etat-signe');
+    expect((await link(42)).status).toBe(400);
+    expect((await link('x'.repeat(501))).status).toBe(400);
+    handoffRole = 'STAFF';
+    expect((await link('etat-signe')).status).toBe(403);
+  });
+});
+
+describe('creditMarket', () => {
+  it.each([
+    [{ country: 'RDC', currency: 'USD' }, 'CD'],
+    [{ country: 'Belgique', currency: 'CDF' }, 'CD'],
+    [{ country: 'Belgique', currency: 'USD' }, 'EUR'],
+    [{ country: 'België', currency: null }, 'EUR'],
+    [{ country: 'BE', currency: 'USD' }, 'EUR'],
+    [{ country: 'France', currency: 'EUR' }, 'EUR'],
+    // Sign-up keeps "RDC" prefilled for some accounts: the legal settings decide.
+    [{ country: 'République Démocratique du Congo', currency: 'USD', legal_country: 'BE' }, 'EUR'],
+    [{ country: 'France', currency: 'USD' }, null],
+    [{ country: 'Belize', currency: 'USD' }, null],
+    [null, null],
+  ])('%j → %p', (row, expected) => expect(creditMarket(row as any)).toBe(expected));
 });

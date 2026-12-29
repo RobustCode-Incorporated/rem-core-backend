@@ -3,7 +3,7 @@ import jwt from 'jsonwebtoken';
 import { randomUUID } from 'crypto';
 import { db } from '../config/db';
 import { createLogger } from '../config/logger';
-import { financeCreditLinks, getStatus, isDrcCompany } from '../services/financeCredits.service';
+import { creditMarket, financeCreditLinks, getStatus } from '../services/financeCredits.service';
 
 const logger = createLogger();
 
@@ -22,7 +22,7 @@ export const createFinanceHandoff = async (req: Request, res: Response): Promise
   const session = (req as any).user;
   const result = await db.query(
     `SELECT u.id, u.email, u.first_name, u.last_name, u.role, c.id AS company_id, c.name AS company_name,
-            c.country, c.currency
+            c.country, c.currency, c.legal_country
        FROM users u JOIN companies c ON c.id = u.company_id
       WHERE u.id = $1 AND u.company_id = $2`,
     [session?.id, session?.companyId],
@@ -37,9 +37,23 @@ export const createFinanceHandoff = async (req: Request, res: Response): Promise
     return;
   }
 
-  // DRC companies pay REM Finance with prepaid credits: no credit left, no entry.
-  const metered = isDrcCompany(user);
-  if (metered) {
+  // Opened from REM Finance to link a company that signed up there (REM Finance ADR-009).
+  // The value is REM Finance's own signed state, given back to it inside the token.
+  const linkState = req.body?.linkState;
+  if (linkState !== undefined && (typeof linkState !== 'string' || !linkState || linkState.length > 500)) {
+    res.status(400).json({ error: 'Demande de liaison invalide.' });
+    return;
+  }
+  if (linkState && user.role !== 'ADMIN') {
+    res.status(403).json({ code: 'ADMIN_ONLY', error: "Seul l'administrateur peut relier l'entreprise à REM Finance." });
+    return;
+  }
+
+  // DRC companies pay REM Finance with prepaid credits: no credit left, no entry. Euro
+  // companies always enter: they keep reading their data, and paid actions stop.
+  const market = creditMarket(user);
+  const metered = market !== null;
+  if (market === 'CD' && !linkState) {
     try {
       const status = await getStatus(user.company_id);
       if (!status || status.balance <= 0) {
@@ -65,6 +79,7 @@ export const createFinanceHandoff = async (req: Request, res: Response): Promise
       company: { id: user.company_id, name: user.company_name },
       // Extra claim: REM Finance can show the credit counter only where it applies.
       metered,
+      ...(linkState ? { link_state: linkState } : {}),
     },
     secret,
     {
@@ -76,5 +91,5 @@ export const createFinanceHandoff = async (req: Request, res: Response): Promise
       jwtid: randomUUID(),
     },
   );
-  res.status(200).json({ url: `${FINANCE_URL}/sso/erp#token=${token}` });
+  res.status(200).json({ url: `${FINANCE_URL}/sso/erp${linkState ? '/link' : ''}#token=${token}` });
 };

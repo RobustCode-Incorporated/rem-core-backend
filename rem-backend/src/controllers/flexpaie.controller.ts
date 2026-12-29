@@ -48,7 +48,7 @@ async function trialEligible(companyId: string): Promise<boolean> {
     `SELECT c.trial_ends_at IS NULL AND c.stripe_subscription_id IS NULL AND c.paid_until IS NULL
             AND c.plan_type IS DISTINCT FROM 'unlimited'
             AND c.billing_provider IS DISTINCT FROM 'stripe'
-            AND NOT EXISTS (SELECT 1 FROM subscription_payments p WHERE p.company_id = c.id AND p.status = 'paid')
+            AND NOT EXISTS (SELECT 1 FROM subscription_payments p WHERE p.company_id = c.id AND p.status = 'paid' AND p.product = 'subscription')
             AS eligible
        FROM companies c WHERE c.id = $1`,
     [companyId],

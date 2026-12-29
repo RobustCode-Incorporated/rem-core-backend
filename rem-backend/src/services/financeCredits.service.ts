@@ -1,5 +1,7 @@
-// REM Finance prepaid credits ("jetons"). Only companies in the DRC are metered;
-// everyone else uses REM Finance without counting.
+// REM Finance prepaid credits ("jetons"). Two markets are metered with the same rules:
+// the DRC (packs in USD/CDF through FlexPaie) and Belgium with the other companies
+// billed in euros (packs in EUR by card, see financeCreditOrders.service.ts).
+// Everyone else uses REM Finance without counting.
 //
 // Every movement is a row of finance_credit_ledger (append-only, unique reference)
 // and companies.finance_credits is kept equal to the sum of those rows: both are
@@ -83,16 +85,38 @@ export function isDrcCompany(row: { country?: unknown; currency?: unknown } | nu
   return DRC_NAMES.has(country) || DRC_NAMES.has(country.replace(/ /g, ''));
 }
 
+const BELGIAN_NAMES = /(^| )(belgique|belgie|belgium|belgien)( |$)/;
+
+// CD: packs in USD/CDF through FlexPaie. EUR: packs in euros by card. null: not metered.
+export type CreditMarket = 'CD' | 'EUR';
+
+export interface MarketRow {
+  country?: unknown;
+  currency?: unknown;
+  legal_country?: unknown;
+}
+
+// The country chosen in the legal settings wins over the free text typed at sign-up.
+export function creditMarket(row: MarketRow | null | undefined): CreditMarket | null {
+  if (!row) return null;
+  if (row.legal_country === 'BE') return 'EUR';
+  if (isDrcCompany(row)) return 'CD';
+  const country = normalizeCountry(row.country);
+  if (country === 'be' || country === 'bel' || BELGIAN_NAMES.test(country)) return 'EUR';
+  return String(row.currency ?? '').trim().toUpperCase() === 'EUR' ? 'EUR' : null;
+}
+
 // ---------------------------------------------------------------------------
 // Ledger
 
-interface Queryable {
+export interface Queryable {
   query: (text: string, params?: any[]) => Promise<any>;
 }
 
 export interface CreditStatus {
   companyId: string;
   metered: boolean;
+  market: CreditMarket | null;
   balance: number;
   expiresAt: string | null;
   currency: string | null;
@@ -102,6 +126,7 @@ interface CompanyCreditRow {
   id: string;
   country: string | null;
   currency: string | null;
+  legal_country?: string | null;
   finance_credits: number | string | null;
   finance_credits_expire_at: Date | string | null;
   welcomed: boolean;
@@ -110,7 +135,7 @@ interface CompanyCreditRow {
 const iso = (value: Date | string | null | undefined): string | null =>
   value ? new Date(value).toISOString() : null;
 
-const COMPANY_SELECT = `SELECT c.id, c.country, c.currency, c.finance_credits, c.finance_credits_expire_at,
+const COMPANY_SELECT = `SELECT c.id, c.country, c.currency, c.legal_country, c.finance_credits, c.finance_credits_expire_at,
           EXISTS (SELECT 1 FROM finance_credit_ledger l WHERE l.reference = 'welcome:' || c.id::text) AS welcomed
      FROM companies c WHERE c.id = $1`;
 
@@ -168,7 +193,7 @@ const isExpired = (row: CompanyCreditRow) =>
 // Welcome credits and expiry, applied only when needed, then the fresh row.
 async function prepare(q: Queryable, companyId: string, lock = false): Promise<CompanyCreditRow | null> {
   let row = await readCompany(q, companyId, lock);
-  if (!row || !isDrcCompany(row)) return row;
+  if (!row || !creditMarket(row)) return row;
   let changed = false;
   if (!row.welcomed) {
     await grantWelcome(q, companyId);
@@ -183,10 +208,12 @@ async function prepare(q: Queryable, companyId: string, lock = false): Promise<C
 }
 
 function toStatus(row: CompanyCreditRow): CreditStatus {
-  const metered = isDrcCompany(row);
+  const market = creditMarket(row);
+  const metered = market !== null;
   return {
     companyId: row.id,
     metered,
+    market,
     balance: Number(row.finance_credits) || 0,
     expiresAt: metered ? iso(row.finance_credits_expire_at) : null,
     currency: row.currency,
@@ -215,7 +242,7 @@ export async function history(companyId: string, limit = 20) {
   }));
 }
 
-async function inTransaction<T>(work: (client: Queryable) => Promise<T>): Promise<T> {
+export async function inTransaction<T>(work: (client: Queryable) => Promise<T>): Promise<T> {
   const client = await db.connect();
   try {
     await client.query('BEGIN');
@@ -252,7 +279,7 @@ async function attempt<T>(work: (client: Queryable, abort: (value: T) => never) 
 
 export type ConsumeResult =
   | { ok: true; charged: number; balance: number; metered: boolean; replay?: boolean }
-  | { ok: false; error: 'FINANCE_CREDITS_EXHAUSTED'; balance: number }
+  | { ok: false; error: 'FINANCE_CREDITS_EXHAUSTED'; balance: number; market: CreditMarket }
   | { ok: false; error: 'UNKNOWN_COMPANY' }
   | { ok: false; error: 'IDEMPOTENCY_KEY_CONFLICT' };
 
@@ -271,7 +298,7 @@ export async function consume(
     const row = await prepare(q, companyId, true);
     if (!row) return abort({ ok: false, error: 'UNKNOWN_COMPANY' });
     const balance = Number(row.finance_credits) || 0;
-    if (!isDrcCompany(row)) return { ok: true, charged: 0, balance, metered: false };
+    if (!creditMarket(row)) return { ok: true, charged: 0, balance, metered: false };
 
     const seen = await q.query(`/* fc:seen */ SELECT company_id FROM finance_credit_ledger WHERE reference = $1`, [reference]);
     if (seen.rows[0]) {
@@ -287,7 +314,7 @@ export async function consume(
       [companyId, units],
     );
     // Nothing was written by the debit: commit, so welcome credits or an expiry stay applied.
-    if (!taken.rowCount) return { ok: false, error: 'FINANCE_CREDITS_EXHAUSTED', balance };
+    if (!taken.rowCount) return { ok: false, error: 'FINANCE_CREDITS_EXHAUSTED', balance, market: creditMarket(row)! };
 
     const logged = await q.query(
       `/* fc:consume */ INSERT INTO finance_credit_ledger (company_id, delta, kind, reference, action, units)
@@ -339,8 +366,8 @@ export async function refund(companyId: string, idempotencyKey: string): Promise
   });
 }
 
-// Called by the FlexPaie settlement, inside its transaction, once the payment has
-// moved from pending to paid. The whole balance gets a new expiry: now + 12 months.
+// Called by the FlexPaie and card settlements, inside their transaction, when the
+// payment moves to paid. False when this payment was already credited. The whole balance gets a new expiry: now + 12 months.
 // Credits already past their date are removed first, so a purchase never revives them.
 export async function creditPurchase(
   q: Queryable,
@@ -366,11 +393,84 @@ export async function creditPurchase(
   return Boolean(r.rowCount);
 }
 
-// Links built from FRONTEND_URL, shared by the internal API and the handoff.
-export function financeCreditLinks() {
+// What is left of one purchase. Credits are spent oldest first, so a purchase still has
+// what the balance holds beyond everything granted after it. Rows that took a purchase
+// back or restored it (reverse:/restore:<payment reference>:<cause>) follow that purchase.
+async function unusedOfPurchase(q: Queryable, companyId: string, paymentReference: string): Promise<number> {
+  const r = await q.query(
+    `/* fc:unused */ WITH grants AS (
+       SELECT g.reference, g.created_at,
+              g.delta + COALESCE((SELECT SUM(m.delta) FROM finance_credit_ledger m
+                                   WHERE m.company_id = g.company_id
+                                     AND split_part(m.reference, ':', 1) IN ('reverse', 'restore')
+                                     AND split_part(m.reference, ':', 2) = split_part(g.reference, ':', 2)), 0) AS credits
+         FROM finance_credit_ledger g
+        WHERE g.company_id = $2 AND g.delta > 0 AND g.kind IN ('welcome', 'purchase', 'adjust')
+          AND split_part(g.reference, ':', 1) <> 'restore')
+     SELECT p.credits, c.finance_credits AS balance,
+            COALESCE((SELECT SUM(l.credits) FROM grants l WHERE l.created_at > p.created_at), 0) AS later
+       FROM grants p, companies c
+      WHERE p.reference = $1 AND c.id = $2`,
+    [`pay:${paymentReference}`, companyId],
+  );
+  const row = r.rows[0];
+  if (!row) return 0;
+  return Math.max(0, Math.min(Number(row.credits), Number(row.balance) - Number(row.later)));
+}
+
+// Moves the balance and writes the matching ledger row, once per reference.
+async function move(q: Queryable, companyId: string, delta: number, kind: 'reversal' | 'adjust', reference: string, action: string) {
+  const r = await q.query(
+    `/* fc:move */ WITH ins AS (
+       INSERT INTO finance_credit_ledger (company_id, delta, kind, reference, action)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (reference) DO NOTHING
+       RETURNING company_id, delta)
+     UPDATE companies c SET finance_credits = c.finance_credits + ins.delta
+       FROM ins WHERE c.id = ins.company_id`,
+    [companyId, delta, kind, reference, action],
+  );
+  return Boolean(r.rowCount);
+}
+
+// The payment of a pack went back to the customer: its unused credits are removed, once
+// per cause. Returns how many were removed. Credits already spent are never claimed back.
+export async function reversePurchase(
+  q: Queryable,
+  companyId: string,
+  paymentReference: string,
+  packId: string,
+  cause: 'refund' | 'dispute',
+): Promise<number> {
+  // Locked first: an action running at the same time is counted before or after, never half.
+  await readCompany(q, companyId, true);
+  await expireIfDue(q, companyId);
+  const units = await unusedOfPurchase(q, companyId, paymentReference);
+  if (!units) return 0;
+  return (await move(q, companyId, -units, 'reversal', `reverse:${paymentReference}:${cause}`, `pack:${packId}`)) ? units : 0;
+}
+
+// A dispute was won: the credits removed when it opened come back, once.
+export async function restorePurchase(
+  q: Queryable,
+  companyId: string,
+  paymentReference: string,
+  packId: string,
+  units: number,
+): Promise<void> {
+  await readCompany(q, companyId, true);
+  await expireIfDue(q, companyId);
+  if (units > 0) await move(q, companyId, units, 'adjust', `restore:${paymentReference}:dispute`, `pack:${packId}`);
+}
+
+// Links built from FRONTEND_URL, shared by the internal API and the handoff. A euro company
+// may have no ERP subscription (it came from REM Finance), and the dashboard is closed
+// without one: it goes straight to the credits page.
+export function financeCreditLinks(market: CreditMarket | null = null) {
   const base = (process.env.FRONTEND_URL || 'https://erp.robust-code.com').replace(/\/$/, '');
+  const billingUrl = `${base}/billing?tab=finance`;
   return {
-    billingUrl: `${base}/billing?tab=finance`,
-    exhaustedUrl: `${base}/dashboard?finance=credits_exhausted`,
+    billingUrl,
+    exhaustedUrl: market === 'EUR' ? `${billingUrl}&finance=credits_exhausted` : `${base}/dashboard?finance=credits_exhausted`,
   };
 }
