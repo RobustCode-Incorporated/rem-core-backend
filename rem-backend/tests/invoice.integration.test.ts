@@ -70,6 +70,7 @@ suite('Factures sur un vrai PostgreSQL', () => {
     const migration = read('../migrations/004_legal_invoices.sql');
     await sql.query(migration);
     await sql.query(migration); // re-runnable
+    await sql.query(read('../migrations/005_credit_notes.sql'));
 
     // The code names public.* tables: rewrite them to this run's schema at the driver.
     const pg = require('pg');
@@ -223,14 +224,15 @@ suite('Factures sur un vrai PostgreSQL', () => {
     expect((await invoice(admin('be'), ok.documentId)).body.data.vat_mention).toBe('Exonéré, article X');
   });
 
-  it('garde le numéro d’une facture annulée et refuse de la rouvrir', async () => {
+  it('ne touche pas une facture que l’on annule : elle garde numéro et statut, un avoir la corrige', async () => {
     const { documentId, invoiceNumber } = (await sell('cd', [{ product_id: ids.cd_p1, quantity: 1 }])).body;
     const put = (status: string) => request(app).put(`/api/sales/documents/${documentId}`).set('Authorization', admin('cd')).send({ status });
     const s0 = await stock('cd', 'p1');
     expect((await put('CANCELLED')).status).toBe(200);
     expect(await stock('cd', 'p1')).toBe(s0 + 1);
-    expect((await put('PAID')).status).toBe(409);
-    expect((await invoice(admin('cd'), documentId)).body.data).toMatchObject({ status: 'CANCELLED', invoice_number: invoiceNumber });
+    expect((await put('PAID')).status).toBe(400);
+    expect((await put('DRAFT')).status).toBe(409);
+    expect((await invoice(admin('cd'), documentId)).body.data).toMatchObject({ status: 'PAID', invoice_number: invoiceNumber, credit: { remaining: '0.00', can_credit: false } });
   });
 
   it('refuse un mélange de devises', async () => {

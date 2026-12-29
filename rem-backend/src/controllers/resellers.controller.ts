@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import { db } from '../config/db';
+import { CREDITS_JOIN, NET_AMOUNT } from '../services/creditNote.service';
 import bcrypt from 'bcrypt';
 
 /**
@@ -128,19 +129,21 @@ export const getResellerPerformance = async (req: Request, res: Response): Promi
     // et capture dynamique des états 'DRAFT' (commandes en cours)
     const financialsQuery = `
       SELECT 
-        type,
-        status, 
-        SUM(total_amount)::float as total_revenue, 
-        COUNT(id)::int as total_invoices
-      FROM public.documents
-      WHERE reseller_id = $1 AND company_id = $2
-      GROUP BY type, status
+        d.type,
+        d.status, 
+        SUM(${NET_AMOUNT})::float as total_revenue, 
+        COUNT(*) FILTER (WHERE cr.credited = 0 OR ${NET_AMOUNT} > 0)::int as total_invoices
+      FROM public.documents d
+      ${CREDITS_JOIN}
+      WHERE d.reseller_id = $1 AND d.company_id = $2
+      GROUP BY d.type, d.status
     `;
     const financialsRes = await db.query(financialsQuery, [resellerId, companyId]);
 
     const topProductsQuery = `
-      SELECT p.name as product_name, SUM(di.quantity)::int as units_sold
+      SELECT p.name as product_name, (SUM(di.quantity) - COALESCE(SUM(c.quantity), 0))::int as units_sold
       FROM public.document_items di
+      LEFT JOIN (SELECT document_item_id, SUM(quantity) AS quantity FROM public.credit_note_items GROUP BY 1) c ON c.document_item_id = di.id
       JOIN public.products p ON di.product_id = p.id
       JOIN public.documents d ON di.document_id = d.id
       WHERE d.reseller_id = $1 AND d.company_id = $2

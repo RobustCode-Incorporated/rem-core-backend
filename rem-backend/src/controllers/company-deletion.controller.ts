@@ -8,6 +8,7 @@ const logger = createLogger();
 // Order matters: rows that reference others go first.
 const PURGE = [
   'DELETE FROM reseller_stocks WHERE reseller_id IN (SELECT id FROM users WHERE company_id = $1)',
+  'DELETE FROM credit_notes WHERE company_id = $1', // takes its lines with it
   'DELETE FROM document_items WHERE document_id IN (SELECT id FROM documents WHERE company_id = $1)',
   'DELETE FROM documents WHERE company_id = $1',
   'DELETE FROM resellers WHERE company_id = $1',
