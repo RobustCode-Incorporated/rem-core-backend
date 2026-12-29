@@ -8,9 +8,13 @@ export class AnalyticsRepository {
     const sqlSnakeCase = `
       SELECT 
           p.name AS product_name, 
-          SUM(COALESCE(di.quantity, 0) * COALESCE(di.unit_price, 0)) AS total_revenue
+          SUM(CASE WHEN c.document_item_id IS NULL THEN COALESCE(di.quantity, 0) * COALESCE(di.unit_price, 0)
+                   -- total_price is VAT-inclusive or not, like the price it comes from: deduct the same kind of amount.
+                   ELSE di.total_price - CASE WHEN d.prices_include_vat THEN c.gross ELSE c.net END END) AS total_revenue
       FROM document_items di
       JOIN documents d ON di.document_id = d.id
+      LEFT JOIN (SELECT document_item_id, SUM(net_amount) AS net, SUM(gross_amount) AS gross FROM credit_note_items GROUP BY 1) c
+        ON c.document_item_id = di.id
       JOIN products p ON di.product_id = p.id
       WHERE d.company_id = $1 
         AND d.status::text IN ('PAID', 'COMPLETED', 'PAYÉ', 'PAYE')

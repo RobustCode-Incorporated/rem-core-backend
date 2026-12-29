@@ -7,7 +7,7 @@
 const NO_DECIMALS = new Set(['XOF', 'XAF', 'RWF', 'BIF']);
 export const currencyDecimals = (currency: string): number => (NO_DECIMALS.has(currency) ? 0 : 2);
 
-const divRound = (a: bigint, b: bigint): bigint => (2n * a + b) / (2n * b); // a >= 0, b > 0, half up
+export const divRound = (a: bigint, b: bigint): bigint => (2n * a + b) / (2n * b); // a >= 0, b > 0, half up
 
 /** Decimal number or string ("12.345") → minor units, rounded half up. */
 export function toMinor(value: number | string, decimals: number): bigint {

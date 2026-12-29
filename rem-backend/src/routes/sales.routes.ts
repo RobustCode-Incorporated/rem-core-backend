@@ -10,6 +10,9 @@ import {
   getDocumentInvoice,
   issueDocumentInvoice
 } from '../controllers/sales.controller';
+import {
+  createDocumentCreditNote, getCreditNoteDocument, getCreditNoteRegister, previewDocumentCreditNote
+} from '../controllers/creditNotes.controller';
 import { 
   getResellersLiveLocation, 
   getResellerPerformance,
@@ -61,6 +64,35 @@ router.get('/documents/:id/invoice', requireAuth, getDocumentInvoice);
  * @access  Administrateur
  */
 router.post('/documents/:id/invoice', requireAuth, issueDocumentInvoice);
+
+/**
+ * @route   POST /api/sales/documents/:id/credit-notes
+ * @desc    Émet une facture d'avoir, totale ou partielle, sur une facture émise. En-tête X-Idempotency-Key obligatoire.
+ *          Corps : { mode: 'full' | 'quantity' | 'discount', lines: [{ id, quantity | amount }], restock, reason }
+ * @access  Administrateur
+ */
+router.post('/documents/:id/credit-notes', requireAuth, createDocumentCreditNote);
+
+/**
+ * @route   POST /api/sales/documents/:id/credit-notes/preview
+ * @desc    Montants exacts de l'avoir demandé, sans rien enregistrer
+ * @access  Administrateur
+ */
+router.post('/documents/:id/credit-notes/preview', requireAuth, previewDocumentCreditNote);
+
+/**
+ * @route   GET /api/sales/credit-notes?from&to&search&page&limit&all
+ * @desc    Registre des avoirs, dans l'ordre des numéros, avec totaux par devise (all=true : toute la période, pour l'export)
+ * @access  Protégé (l'entreprise du jeton ; un revendeur ne lit que les avoirs de ses ventes)
+ */
+router.get('/credit-notes', requireAuth, getCreditNoteRegister);
+
+/**
+ * @route   GET /api/sales/credit-notes/:id
+ * @desc    Données d'impression de l'avoir (figées)
+ * @access  Protégé (comme le registre)
+ */
+router.get('/credit-notes/:id', requireAuth, getCreditNoteDocument);
 
 /**
  * @route   POST /api/sales/documents
