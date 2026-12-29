@@ -64,7 +64,7 @@ export const requestRestock = async (req: Request, res: Response): Promise<void>
         [totalDocumentAmount, docId]
       );
       return docId as string;
-    });
+    }, user);
     logger.info({ docId, resellerId: user.id }, '[REM RESTOCK] Demande créée avec succès.');
 
     res.status(201).json({ success: true, message: "Demande de réapprovisionnement envoyée.", docId });
@@ -137,7 +137,7 @@ export const validateRestock = async (req: Request, res: Response): Promise<void
         `UPDATE public.documents SET status = 'PAID', updated_at = NOW() WHERE id = $1`,
         [id]
       );
-    });
+    }, (req as any).user);
     res.status(200).json({ success: true, message: "Réapprovisionnement validé. Les stocks Admin et Revendeur ont été ajustés." });
 
   } catch (error: any) {

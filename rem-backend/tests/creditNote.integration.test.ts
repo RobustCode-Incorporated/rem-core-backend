@@ -54,6 +54,12 @@ suite('Avoirs sur un vrai PostgreSQL', () => {
   const put = (k: string, doc: string, status: string, extra = {}) => request(app).put(`/api/sales/documents/${doc}`).set('Authorization', admin(k)).send({ status, ...extra });
   const stock = async (k: string, p: string) => (await one('SELECT quantity FROM reseller_stocks WHERE reseller_id = $1 AND product_id = $2', [ids[`${k}_STAFF`], ids[`${k}_${p}`]])).quantity;
   const row = (id: string) => one('SELECT * FROM documents WHERE id = $1', [id]);
+  /** What only the past, or somebody who switches the triggers off, can write. */
+  const force = async (text: string, params: any[]) => {
+    await sql.query('SET session_replication_role = replica');
+    await sql.query(text, params);
+    await sql.query('SET session_replication_role = origin');
+  };
   const count = async (k: string) => (await one('SELECT count(*)::int n FROM credit_notes WHERE company_id = $1', [ids[k]])).n;
 
   beforeAll(async () => {
@@ -66,6 +72,7 @@ suite('Avoirs sur un vrai PostgreSQL', () => {
     const migration = read('../migrations/005_credit_notes.sql');
     await sql.query(migration);
     await sql.query(migration); // re-runnable
+    for (const m of ['006_fiscal_records', '006b_fiscal_records_lock']) await sql.query(read(`../migrations/${m}.sql`));
 
     const pg = require('pg');
     const query = pg.Client.prototype.query;
@@ -303,7 +310,7 @@ suite('Avoirs sur un vrai PostgreSQL', () => {
 
   it('registre : ordre des numéros, dates, recherche, totaux et export complet', async () => {
     for (let i = 0; i < 4; i++) await credit('reg', (await sell('reg', 1, 0, { name: i ? 'Alpha' : 'Beta 100%' })).id, { reason: `Motif ${i}` });
-    await sql.query("UPDATE credit_notes SET credit_date = DATE '2026-01-01' + sequence WHERE company_id = $1", [ids.reg]);
+    await force("UPDATE credit_notes SET credit_date = DATE '2026-01-01' + sequence WHERE company_id = $1", [ids.reg]);
     const list = (q = '') => get(`/sales/credit-notes?${q}`, admin('reg'));
     const all = await list('all=true');
     expect(all.data.map((n: any) => n.number)).toEqual(['A-000001', 'A-000002', 'A-000003', 'A-000004']);
@@ -349,7 +356,7 @@ suite('Avoirs sur un vrai PostgreSQL', () => {
 
   it('facture annulée avant les avoirs : régularisable en une fois, sans stock ni double déduction', async () => {
     const sale = await sell('old', 2, 1);
-    await sql.query("UPDATE documents SET status = 'CANCELLED' WHERE id = $1", [sale.id]); // what the previous version did
+    await force("UPDATE documents SET status = 'CANCELLED' WHERE id = $1", [sale.id]); // what the previous version did
     const s0 = await stock('old', 'p1');
     expect((await get(`/sales/documents/${sale.id}/invoice`, admin('old'))).data.credit).toMatchObject({ can_credit: true, can_restock: false, full_only: true });
     expect((await credit('old', sale.id, { restock: true })).body.code).toBe('RESTOCK_NOT_ALLOWED');
@@ -371,12 +378,12 @@ suite('Avoirs sur un vrai PostgreSQL', () => {
     });
   });
 
-  it('une facture qui a un avoir ne peut pas être supprimée ; l’entreprise entière, si', async () => {
+  it('une facture qui a un avoir ne peut pas être supprimée, même quand l’entreprise ferme', async () => {
     const doc = (await one('SELECT document_id FROM credit_notes WHERE company_id = $1 LIMIT 1', [ids.reg])).document_id;
-    await expect(sql.query('DELETE FROM documents WHERE id = $1', [doc])).rejects.toThrow(/credit_note/);
+    await expect(sql.query('DELETE FROM documents WHERE id = $1', [doc])).rejects.toThrow(/not allowed/);
     const r = await request(app).delete('/api/stripe/cancel-account').set('Authorization', admin('reg'));
     expect(r.status).toBe(200);
-    expect(await count('reg')).toBe(0);
-    expect(await count('race')).toBeGreaterThan(0);
+    expect(await count('reg')).toBe(4);
+    expect((await one('SELECT count(*)::int n FROM documents WHERE company_id = $1', [ids.reg])).n).toBe(4);
   });
 });

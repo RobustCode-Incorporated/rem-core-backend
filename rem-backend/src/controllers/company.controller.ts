@@ -76,7 +76,7 @@ export const updateLegalSettings = async (req: Request, res: Response): Promise<
         logoId = (await client.query('SELECT id FROM company_logos WHERE company_id = $1 AND sha256 = $2', [companyId, logo.sha256])).rows[0].id;
       }
       await client.query('UPDATE companies SET legal_logo_id = $2 WHERE id = $1', [companyId, logoId]);
-    });
+    }, session(req));
     res.json(await settingsPayload(companyId));
   } catch (error) {
     fail(res, error, '[COMPANY LEGAL] Enregistrement impossible');
@@ -93,9 +93,9 @@ export const updateProductVatRate = async (req: Request, res: Response): Promise
     return;
   }
   try {
-    const r = await db.query('UPDATE products SET vat_rate = $1 WHERE id = $2 AND company_id = $3 RETURNING id, vat_rate', [
+    const r = await withTransaction((client) => client.query('UPDATE products SET vat_rate = $1 WHERE id = $2 AND company_id = $3 RETURNING id, vat_rate', [
       rate, req.params.id, session(req).companyId,
-    ]);
+    ]), session(req));
     if (!r.rows[0]) throw new HttpError(404, 'Produit introuvable.');
     res.json(r.rows[0]);
   } catch (error) {

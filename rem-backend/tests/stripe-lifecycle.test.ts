@@ -47,7 +47,7 @@ beforeAll(async () => {
       created_at timestamptz DEFAULT now(), updated_at timestamptz DEFAULT now(),
       plan_type varchar DEFAULT 'entrée', chosen_plan varchar, is_premium boolean DEFAULT false,
       stripe_subscription_id varchar, trial_ends_at timestamp,
-      billing_provider varchar(20), paid_until timestamptz, renewal_reminder_sent varchar(20));
+      billing_provider varchar(20), paid_until timestamptz, renewal_reminder_sent varchar(20), closed_at timestamptz);
     CREATE TABLE subscription_payments (company_id uuid, status varchar);
   `);
   /* eslint-disable @typescript-eslint/no-var-requires */

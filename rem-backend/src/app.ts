@@ -3,6 +3,7 @@ import cors from 'cors';
 import { createLogger } from './config/logger';
 import { db } from './config/db';
 import { jwtSecret } from './config/jwt';
+import { withTransaction } from './config/transaction';
 
 // Refuse to start without a real signing secret.
 jwtSecret();
@@ -13,6 +14,7 @@ import analyticsRoutes from './routes/analytics.routes';
 import { routeRouter } from './routes/route.routes';
 import { billingRouter } from './routes/billing.routes';
 import { companyRouter } from './routes/company.routes';
+import { fiscalRouter } from './routes/fiscal.routes';
 import { CREDITS_JOIN, NET_AMOUNT } from './services/creditNote.service';
 import { parseRate } from './services/companyLegal.service';
 import { flexpaieWebhook } from './controllers/flexpaie.controller';
@@ -23,7 +25,7 @@ import { deleteCompany } from './controllers/company-deletion.controller';
 
 // IMPORT MIDDLEWARE D'AUTHENTIFICATION HARMONISÉ
 import { requireAuth } from './middlewares/auth.middleware'; 
-import { requireActiveCompany } from './middlewares/subscription.middleware';
+import { refuseClosedCompany, requireActiveCompany } from './middlewares/subscription.middleware';
 
 const logger = createLogger();
 const app = express();
@@ -65,6 +67,7 @@ app.use('/api/sales', salesRouter);
 app.use('/api/auth', authRouter);
 app.use('/api/resellers', resellerRouter);
 app.use('/api/analytics', analyticsRoutes);
+app.use('/api/fiscal', fiscalRouter); // Clôtures, journal, archives
 app.use('/api/route', routeRouter);
 app.use('/api/billing', billingRouter); // Abonnements FlexPaie (RDC : mobile money + carte)
 // Callback FlexPaie : public, le paiement n'est appliqué qu'après vérification auprès de FlexPaie.
@@ -72,7 +75,7 @@ app.post('/api/webhooks/flexpaie', flexpaieWebhook); // Proxy OSRM pour les itin
 
 // 💳 Routes de Facturation & Abonnements Stripe sécurisées
 // L'injection de requireAuth permet d'alimenter correctement req.user pour le contrôleur !
-app.post('/api/stripe/checkout', requireAuth, createCheckoutSession);
+app.post('/api/stripe/checkout', requireAuth, refuseClosedCompany, createCheckoutSession);
 app.delete('/api/stripe/cancel-account', requireAuth, deleteCompany);
 
 // Récupération du catalogue produits
@@ -104,11 +107,11 @@ app.post('/api/products', requireAuth, async (req: Request, res: Response): Prom
   }
 
   try {
-    const result = await db.query(
+    const result = await withTransaction((client) => client.query(
       `INSERT INTO products (name, purchase_price, selling_price, stock_quantity, min_stock_alert, currency, company_id, vat_rate) 
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
       [name, purchasePrice, sellingPrice, stockQuantity, minStockAlert, currency, company_id, vat]
-    );
+    ), (req as any).user);
     res.status(201).json(result.rows[0]);
   } catch (error) {
     logger.error(error, 'Erreur lors de la création du produit');

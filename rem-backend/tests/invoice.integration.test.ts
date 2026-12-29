@@ -70,7 +70,7 @@ suite('Factures sur un vrai PostgreSQL', () => {
     const migration = read('../migrations/004_legal_invoices.sql');
     await sql.query(migration);
     await sql.query(migration); // re-runnable
-    await sql.query(read('../migrations/005_credit_notes.sql'));
+    for (const m of ['005_credit_notes', '006_fiscal_records', '006b_fiscal_records_lock']) await sql.query(read(`../migrations/${m}.sql`));
 
     // The code names public.* tables: rewrite them to this run's schema at the driver.
     const pg = require('pg');

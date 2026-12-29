@@ -125,7 +125,7 @@ export const processRetailCheckout = async (req: Request, res: Response): Promis
       await saveSale(client, documentId, lines, priced, company);
       const invoice = await issueIfPossible(client, companyId, documentId, customer);
       return { documentId, totalAmount: priced.total, currency: priced.currency, invoiceNumber: invoice.invoiceNumber ?? null };
-    });
+    }, user);
 
     logger.info({ documentId: sale.documentId }, `[REM CAISSE SUCCESS] Vente au détail encaissée et stock déduit.`);
     res.status(201).json({ success: true, message: "Vente encaissée avec succès", ...sale });
@@ -188,7 +188,7 @@ export const createSalesDocument = async (req: Request, res: Response): Promise<
       }
       const invoice = status === 'PAID' && canBeInvoiced(type) ? await issueIfPossible(client, companyId, docId) : null;
       return { documentId: docId, totalAmount: Number(priced.total), currency: priced.currency, invoiceNumber: invoice?.invoiceNumber ?? null };
-    });
+    }, user);
 
     logger.info({ docId: created.documentId }, "[REM SALES SUCCESS] Document créé avec succès au selling_price");
     res.status(201).json({ message: 'Document enregistré avec succès', ...created });
@@ -331,7 +331,7 @@ export const updateDocumentStatus = async (req: Request, res: Response): Promise
       await client.query(`UPDATE documents SET status = $1, updated_at = NOW() WHERE id = $2 AND company_id = $3`, [newStatus, id, companyId]);
       if (newStatus !== 'PAID' || !canBeInvoiced(type)) return { invoiceNumber: invoiced ?? null };
       return { invoiceNumber: (await issueIfPossible(client, companyId, id)).invoiceNumber ?? null };
-    });
+    }, user);
 
     res.status(200).json({ success: true, message: "Document mis à jour avec succès", ...result });
   } catch (error) {
@@ -387,7 +387,7 @@ export const syncOfflineDocument = async (req: Request, res: Response): Promise<
           VALUES ($1, $2, $3, $4, $5);
         `, [id, item.product_id || item.productId, item.quantity, item.unit_price || item.unitPrice || 0, item.total_price || item.totalPrice || 0]);
       }
-    });
+    }, (req as any).user);
     res.status(201).json({ success: true, message: 'Synchronisé avec succès' });
   } catch (error) {
     logger.error(error, '[REM SYNC ERROR]');
@@ -506,7 +506,7 @@ export const issueDocumentInvoice = async (req: Request, res: Response): Promise
   }
   try {
     if (!isUuid(req.params.id)) throw new HttpError(404, 'Document introuvable.');
-    const result = await withTransaction((client) => issueInvoice(client, user.companyId, req.params.id));
+    const result = await withTransaction((client) => issueInvoice(client, user.companyId, req.params.id), user);
     if (!result.issued) {
       res.status(422).json({ success: false, error: "Complétez l'identité légale de l'entreprise.", missing: result.missing });
       return;
