@@ -63,7 +63,7 @@ suite('Caisse centrale sur un vrai PostgreSQL', () => {
     await sql.query(`CREATE SCHEMA ${schema}; SET search_path TO ${schema}`);
     const read = (f: string) => readFileSync(path.join(__dirname, f), 'utf8').replace(/public\./g, '');
     await sql.query(read('fixtures/base-schema.sql'));
-    const files = readdirSync(path.join(__dirname, '../migrations')).filter((f) => /^\d{3}_.*\.sql$/.test(f) && f > '002').sort();
+    const files = readdirSync(path.join(__dirname, '../migrations')).filter((f) => /^\d{3}b?_.*\.sql$/.test(f) && f > '002').sort();
     for (const f of [...files, '008_sale_seller.sql']) await sql.query(read(`../migrations/${f}`)); // 008 is re-runnable
     const pg = require('pg');
     const query = pg.Client.prototype.query;

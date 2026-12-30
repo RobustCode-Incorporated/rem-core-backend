@@ -65,7 +65,7 @@ suite('Parcours RDC sur un vrai PostgreSQL', () => {
     const read = (f: string) => readFileSync(path.join(__dirname, f), 'utf8').replace(/public\./g, '');
     await sql.query(read('fixtures/base-schema.sql'));
     // Every migration after 001 (already in the base schema), including those merged later, then 007 a second time.
-    const files = readdirSync(path.join(__dirname, '../migrations')).filter((f) => /^\d{3}_.*\.sql$/.test(f) && f > '002').sort();
+    const files = readdirSync(path.join(__dirname, '../migrations')).filter((f) => /^\d{3}b?_.*\.sql$/.test(f) && f > '002').sort();
     for (const f of [...files, '007_idempotency.sql']) await sql.query(read(`../migrations/${f}`));
     const pg = require('pg');
     const query = pg.Client.prototype.query;
