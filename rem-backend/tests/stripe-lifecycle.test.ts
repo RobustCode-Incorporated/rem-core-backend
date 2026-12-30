@@ -48,7 +48,7 @@ beforeAll(async () => {
       plan_type varchar DEFAULT 'entrée', chosen_plan varchar, is_premium boolean DEFAULT false,
       stripe_subscription_id varchar, trial_ends_at timestamp,
       billing_provider varchar(20), paid_until timestamptz, renewal_reminder_sent varchar(20));
-    CREATE TABLE subscription_payments (company_id uuid, status varchar);
+    CREATE TABLE subscription_payments (company_id uuid, status varchar, product varchar DEFAULT 'subscription');
   `);
   /* eslint-disable @typescript-eslint/no-var-requires */
   app = require('../src/app').default;

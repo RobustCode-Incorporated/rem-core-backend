@@ -13,6 +13,7 @@ import analyticsRoutes from './routes/analytics.routes';
 import { stockRouter } from './routes/stock.routes';
 import { routeRouter } from './routes/route.routes';
 import { billingRouter } from './routes/billing.routes';
+import { internalFinanceCreditsRouter } from './routes/internalFinanceCredits.routes';
 import { companyRouter } from './routes/company.routes';
 import { fiscalRouter } from './routes/fiscal.routes';
 import { CREDITS_JOIN, NET_AMOUNT } from './services/creditNote.service';
@@ -62,6 +63,9 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   logger.info({ method: req.method, url: req.url }, 'Requête HTTP entrante');
   next();
 });
+
+// API interne REM Finance → ERP (serveur à serveur, secret FINANCE_METER_SECRET, sans session ni CORS utile).
+app.use('/api/internal/finance-credits', internalFinanceCreditsRouter);
 
 // Aiguillage des modules applicatifs
 // Données métier : réservées aux entreprises dont l'accès est ouvert (402 sinon).
