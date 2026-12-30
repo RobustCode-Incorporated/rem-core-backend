@@ -99,6 +99,11 @@ app.get('/api/products', requireAuth, async (req: Request, res: Response): Promi
 
 // Création d'un produit
 app.post('/api/products', requireAuth, async (req: Request, res: Response): Promise<void> => {
+  // The catalogue and the central stock belong to the administrator: a reseller asks for a restock instead.
+  if ((req as any).user.role !== 'ADMIN') {
+    res.status(403).json({ error: "Seul l'administrateur ajoute des produits au catalogue.", code: 'FORBIDDEN' });
+    return;
+  }
   const { name, purchasePrice, sellingPrice, stockQuantity, minStockAlert, currency, vatRate } = req.body;
   const company_id = (req as any).user.companyId as string;
   // Empty = VAT rate of the company.

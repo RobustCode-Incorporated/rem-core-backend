@@ -436,6 +436,8 @@ suite('Caisse centrale sur un vrai PostgreSQL', () => {
       const created = (await post(s.admin, '/products', { name: 'Huile', purchasePrice: 1, sellingPrice: 2, stockQuantity: 8, minStockAlert: 1, currency: 'CDF' })).body;
       expect((await history(s, s.admin, created.id)).movements).toMatchObject([{ kind: 'INITIAL', quantity_before: 0, change: 8, quantity_after: 8 }]);
       expect((await post(s.admin, '/products', { name: 'X', purchasePrice: 1, sellingPrice: 2, stockQuantity: -8 })).status).toBe(400);
+      expect((await post(s.staff, '/products', { name: 'X', purchasePrice: 1, sellingPrice: 2, stockQuantity: 8 })).status).toBe(403);
+      expect((await sql.query("SELECT 1 FROM products WHERE company_id = $1 AND name = 'X'", [s.id])).rowCount).toBe(0);
       const invoiced = (await sell(s, 3)).body.documentId;
       await credit(s, invoiced, {}, 'h');
       await sql.query('UPDATE companies SET legal_name = NULL WHERE id = $1', [s.id]);
