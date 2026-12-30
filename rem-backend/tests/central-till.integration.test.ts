@@ -16,6 +16,8 @@ jest.setTimeout(30000);
 
 suite('Caisse centrale sur un vrai PostgreSQL', () => {
   const schema = `till_test_${process.pid}`;
+  // app: one server on 127.0.0.1. supertest otherwise opens a port per request, on every address: on a busy machine,
+  // a request to 127.0.0.1 can then reach another program that listens there on the same port.
   let sql: Client, app: any, db: any, n = 0;
   const one = async (text: string, params: any[] = []) => (await sql.query(text, params)).rows[0];
   const LEGAL = {
@@ -72,11 +74,12 @@ suite('Caisse centrale sur un vrai PostgreSQL', () => {
     };
     process.env.DATABASE_URL = `${url}${url!.includes('?') ? '&' : '?'}options=${encodeURIComponent(`-c search_path=${schema}`)}`;
     process.env.PG_POOL_MAX = '10';
-    app = require('../src/app').default;
+    app = await new Promise((resolve) => { const s = require('../src/app').default.listen(0, '127.0.0.1', () => resolve(s)); });
     db = require('../src/config/db').db;
   }, 30000);
 
   afterAll(async () => {
+    app?.close();
     await db?.end();
     await sql?.query(`DROP SCHEMA ${schema} CASCADE`);
     await sql?.end();
