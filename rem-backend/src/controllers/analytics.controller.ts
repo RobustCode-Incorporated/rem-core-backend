@@ -13,7 +13,8 @@ export class AnalyticsController {
         return res.status(400).json({ success: false, error: "Company ID manquant" });
       }
 
-      const data = await this.analyticsRepository.getProductRevenueDistribution(company_id as string);
+      const user = (req as any).user;
+      const data = await this.analyticsRepository.getProductRevenueDistribution(company_id as string, user.role === 'STAFF' ? user.id : null);
       
       // Toujours un succès HTTP 200 pour éviter de bloquer l'UX du tableau de bord
       return res.json({

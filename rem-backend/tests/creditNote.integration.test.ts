@@ -62,6 +62,7 @@ suite('Avoirs sur un vrai PostgreSQL', () => {
     await sql.query(`CREATE SCHEMA ${schema}; SET search_path TO ${schema}`);
     const read = (f: string) => readFileSync(path.join(__dirname, f), 'utf8').replace(/public\./g, '');
     await sql.query(read('fixtures/base-schema.sql'));
+    await sql.query(read('../migrations/008_sale_seller.sql'));
     await sql.query(read('../migrations/004_legal_invoices.sql'));
     const migration = read('../migrations/005_credit_notes.sql');
     await sql.query(migration);

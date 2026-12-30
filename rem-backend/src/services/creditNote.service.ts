@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import type { PoolClient } from 'pg';
 import { db } from '../config/db';
 import { HttpError } from '../config/transaction';
+import { returnStock } from './stock.service';
 import { missingLegalFields } from './companyLegal.service';
 import { TIME_ZONES, issuerOf, loadCompany, perUnit } from './invoice.service';
 import { VatGroup, currencyDecimals, divRound, fromMinor, toMinor } from './vat.service';
@@ -175,20 +176,7 @@ export async function createCreditNote(
 
   // Each unit is credited once, so it comes back in stock once at most. Same place as a cancelled sale.
   if (input.restock) {
-    const back = new Map<string, number>();
-    for (const l of lines) if (l.source.productId) back.set(l.source.productId, (back.get(l.source.productId) || 0) + l.quantity);
-    // Always in the same order of products, as the sales: no deadlock between them.
-    for (const [productId, quantity] of [...back].sort(([a], [b]) => a.localeCompare(b))) {
-      if (doc.reseller_id) {
-        await client.query(
-          `INSERT INTO public.reseller_stocks (reseller_id, product_id, quantity) VALUES ($1, $2, $3)
-           ON CONFLICT (reseller_id, product_id) DO UPDATE SET quantity = public.reseller_stocks.quantity + EXCLUDED.quantity, updated_at = NOW()`,
-          [doc.reseller_id, productId, quantity],
-        );
-      } else {
-        await client.query('UPDATE public.products SET stock_quantity = stock_quantity + $1 WHERE id = $2 AND company_id = $3', [quantity, productId, user.companyId]);
-      }
-    }
+    await returnStock(client, user.companyId, doc.reseller_id, lines.map((l) => ({ productId: l.source.productId, quantity: l.quantity })));
   }
 
   // The issuer as it is today; the customer and the reason for not charging VAT as on the invoice.

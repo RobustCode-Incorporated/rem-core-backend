@@ -4,7 +4,7 @@ import { documentCurrencySql } from '../services/invoice.service';
 export class AnalyticsRepository {
   constructor(private db: Pool) {}
 
-  async getProductRevenueDistribution(companyId: string) {
+  async getProductRevenueDistribution(companyId: string, resellerId: string | null = null) {
     // 💡 Variante A : Syntaxe Standard PostgreSQL (snake_case)
     const sqlSnakeCase = `
       SELECT 
@@ -20,6 +20,7 @@ export class AnalyticsRepository {
         ON c.document_item_id = di.id
       JOIN products p ON di.product_id = p.id
       WHERE d.company_id = $1 
+        AND ($2::text IS NULL OR d.reseller_id::text = $2) -- a reseller: their own sales only
         AND d.status::text IN ('PAID', 'COMPLETED', 'PAYÉ', 'PAYE')
       GROUP BY 1, 2
       ORDER BY total_revenue DESC;
@@ -41,7 +42,7 @@ export class AnalyticsRepository {
 
     try {
       // Stratégie 1 : On tente la version standard
-      const { rows } = await this.db.query(sqlSnakeCase, [companyId]);
+      const { rows } = await this.db.query(sqlSnakeCase, [companyId, resellerId]);
       return rows;
     } catch (errorSnake: any) {
       console.warn("⚠️ [ANALYTICS] Échec de la structure standard (snake_case). Tentative de secours en camelCase...");
@@ -49,7 +50,7 @@ export class AnalyticsRepository {
       try {
         // Stratégie 2 : On tente la version camelCase
         const { rows } = await this.db.query(sqlCamelCase, [companyId]);
-        return rows;
+        return resellerId ? [] : rows;
       } catch (errorCamel: any) {
         
         // 🚨 STRATÉGIE DE SECOURS SÉNIOR : On refuse de renvoyer une 500 pour de la data de statistiques

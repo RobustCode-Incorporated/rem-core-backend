@@ -62,6 +62,7 @@ suite('Factures sur un vrai PostgreSQL', () => {
     await sql.query(`CREATE SCHEMA ${schema}; SET search_path TO ${schema}`);
     const read = (f: string) => readFileSync(path.join(__dirname, f), 'utf8').replace(/public\./g, '');
     await sql.query(read('fixtures/base-schema.sql'));
+    await sql.query(read('../migrations/008_sale_seller.sql'));
     // A sale made before the migration.
     await company('old', 'RDC', 'CDF');
     const old = await one("INSERT INTO documents (company_id, reseller_id, type, number, status, total_amount) VALUES ($1, $2, 'SALE', 'CASH-1', 'PAID', 210.50) RETURNING id", [ids.old, ids.old_STAFF]);

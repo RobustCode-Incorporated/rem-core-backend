@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { db } from '../config/db';
 import { HttpError, withTransaction } from '../config/transaction';
 import { runOnce } from '../services/idempotency.service';
+import { returnStock, takeStock } from '../services/stock.service';
 import { parseQuantity } from '../services/invoice.service';
 import { createLogger } from '../config/logger';
 
@@ -82,6 +83,10 @@ export const requestRestock = async (req: Request, res: Response): Promise<void>
  */
 export const validateRestock = async (req: Request, res: Response): Promise<void> => {
   const { id } = req.params;
+  if ((req as any).user?.role !== 'ADMIN') {
+    res.status(403).json({ success: false, error: "Seule l'administration peut valider un réapprovisionnement." });
+    return;
+  }
 
   try {
     await withTransaction(async (client) => {
@@ -103,35 +108,10 @@ export const validateRestock = async (req: Request, res: Response): Promise<void
         [id]
       );
 
-      // 3. Boucle de vérification et de transfert de flux de stock (Admin -> Revendeur)
-      for (const item of items.rows) {
-        // Vérification de la disponibilité du stock central (chez l'Admin)
-        const productCheck = await client.query(
-          `SELECT stock_quantity, name FROM public.products WHERE id = $1 AND company_id = $2`,
-          [item.product_id, company_id]
-        );
-
-        const adminStock = productCheck.rows[0]?.stock_quantity || 0;
-        const productName = productCheck.rows[0]?.name || "Produit inconnu";
-
-        if (adminStock < item.quantity) {
-          throw new Error(`Stock Admin insuffisant pour le produit : ${productName} (Disponible: ${adminStock}, Demandé: ${item.quantity})`);
-        }
-
-        // A. Déduction du stock global de l'Admin
-        await client.query(
-          `UPDATE public.products SET stock_quantity = stock_quantity - $1 WHERE id = $2`,
-          [item.quantity, item.product_id]
-        );
-
-        // B. Attribution ou mise à jour (Upsert) du stock pour le Revendeur
-        await client.query(`
-          INSERT INTO public.reseller_stocks (reseller_id, product_id, quantity)
-          VALUES ($1, $2, $3)
-          ON CONFLICT (reseller_id, product_id) 
-          DO UPDATE SET quantity = public.reseller_stocks.quantity + EXCLUDED.quantity
-        `, [reseller_id, item.product_id, item.quantity]);
-      }
+      // 3. Transfert (Admin -> Revendeur) : jamais sous zéro, même pendant une vente à la caisse centrale
+      const goods = items.rows.map((i) => ({ productId: i.product_id as string | null, quantity: i.quantity as number }));
+      await takeStock(client, company_id, null, goods);
+      await returnStock(client, company_id, reseller_id, goods);
 
       // 4. Clôturer le document en changeant le statut à 'PAID'
       await client.query(

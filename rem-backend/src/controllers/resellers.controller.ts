@@ -179,19 +179,28 @@ export const getMyStock = async (req: Request, res: Response): Promise<void> => 
   }
 
   try {
-    const query = `
+    // The till reads this list. An administrator sells from the central depot; every other account has its own.
+    const query = user.role === 'ADMIN' ? `
+      SELECT id, stock_quantity AS quantity, min_stock_alert AS min_threshold, id AS product_id, name AS product_name,
+             selling_price, currency
+      FROM public.products
+      WHERE company_id = $1
+      ORDER BY name
+    ` : `
       SELECT 
         rs.id,
         rs.quantity,
         rs.min_threshold,
         rs.product_id,
-        p.name as product_name
+        p.name as product_name,
+        p.selling_price,
+        p.currency
       FROM public.reseller_stocks rs
       JOIN public.products p ON rs.product_id = p.id
       WHERE rs.reseller_id = $1
     `;
     
-    const result = await db.query(query, [user.id]);
+    const result = await db.query(query, [user.role === 'ADMIN' ? user.companyId : user.id]);
     
     // 🛠️ CORRECTION : Calcul et injection des données pour les donuts de stock optimal par marchandise
     const formattedData = result.rows.map(row => {
@@ -222,6 +231,8 @@ export const getMyStock = async (req: Request, res: Response): Promise<void> => 
         percentage: percentage,             // 👈 Requis pour le Donut
         stock_status: stockStatus,           // 👈 Requis pour le Donut (CRITICAL, WARNING, OPTIMAL)
         product_id: row.product_id,
+        selling_price: row.selling_price,
+        currency: row.currency,
         products: { 
           name: row.product_name 
         } 
