@@ -11,6 +11,8 @@ Le compte Stripe est partagé avec d'autres produits. Un événement concerne RE
 - checkout : `client_reference_id` est l'identifiant d'une entreprise **et** le prix est l'un des `STRIPE_PRICE_*` ;
 - facture ou abonnement : l'identifiant d'abonnement est celui enregistré sur une entreprise.
 
+- achat de jetons REM Finance : session `mode: payment` ou paiement portant `metadata.kind = rem_finance_credits`. Il suit un chemin séparé (`financeCreditOrders.service.ts`, voir `FINANCE-CREDITS.md`) et ne touche jamais à l'abonnement. À l'inverse, un événement d'abonnement ne donne jamais de jetons.
+
 Tout le reste reçoit 200 et ne change rien.
 
 ## Effet par événement
@@ -40,6 +42,6 @@ Chaque requête vers `/api/sales`, `/api/resellers`, `/api/analytics` et `/api/p
 
 ## Réglages Stripe à vérifier
 
-- Événements du point de terminaison : `checkout.session.completed`, `invoice.paid`, `invoice.payment_failed`, `customer.subscription.updated`, `customer.subscription.deleted`.
+- Événements du point de terminaison : `checkout.session.completed`, `invoice.paid`, `invoice.payment_failed`, `customer.subscription.updated`, `customer.subscription.deleted`. Pour les jetons, ajouter : `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, `checkout.session.expired`, `charge.refunded`, `charge.dispute.created`, `charge.dispute.closed`.
 - Billing > Revenue recovery > Retries : après le dernier échec, **annuler l'abonnement** (ou le marquer impayé). Avec « laisser en retard de paiement », l'accès ne se fermerait jamais.
 - `STRIPE_PRICE_ENTREE`, `STRIPE_PRICE_STANDARD`, `STRIPE_PRICE_PRO` identiques aux prix écrits dans `Billing.vue` du frontend : un prix inconnu est maintenant refusé au checkout (400).

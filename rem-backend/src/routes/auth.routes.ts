@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { registerCompanyAndUser, loginUser, getCompanyById } from '../controllers/auth.controller'; 
 import { requireAuth } from '../middlewares/auth.middleware'; 
+import { refuseClosedCompany } from '../middlewares/subscription.middleware';
 import { createFinanceHandoff } from '../controllers/finance.controller';
 import {
   completeOAuthSignup,
@@ -44,7 +45,9 @@ router.post('/oauth/complete-signup', completeOAuthSignup);
  * @route   GET /api/auth/companies/:id
  * @access  Protégé
  */
-router.get('/companies/:id', requireAuth, getCompanyById); 
+// Another company's id goes straight to the handler, which answers 404 without reading the database.
+router.get('/companies/:id', requireAuth, (req, res, next) =>
+  (req.params.id === (req as any).user.companyId ? refuseClosedCompany(req, res, next) : next()), getCompanyById);
 
 /**
  * @route   POST /api/auth/finance-handoff

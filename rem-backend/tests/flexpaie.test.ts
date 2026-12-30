@@ -59,6 +59,7 @@ describe('POST /api/billing/flexpaie/checkout', () => {
   beforeEach(() => {
     mockedQuery.mockImplementation(async (sql: string) => {
       if (sql.startsWith('SELECT plan_type, billing_provider')) return { rowCount: 1, rows: [{ plan_type: 'entrée' }] } as any;
+      if (sql.startsWith('INSERT INTO idempotency_requests')) return { rowCount: 1, rows: [{ key: 'open' }] } as any;
       return { rowCount: 1, rows: [] } as any;
     });
   });

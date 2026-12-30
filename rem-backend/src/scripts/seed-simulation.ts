@@ -7,6 +7,7 @@ import { db } from '../config/db';
 export const runDataSimulation = async (companyId: string): Promise<void> => {
   console.log("⚡ [SEED FACTORY] Début du nettoyage et de la restructuration des données transactionnelles...");
 
+  const client = await db.connect(); // BEGIN and COMMIT need one connection
   try {
     // Purge complète et ordonnée (Cascading automatique sur les items)
     await db.query('TRUNCATE TABLE public.document_items CASCADE;');
@@ -40,7 +41,7 @@ export const runDataSimulation = async (companyId: string): Promise<void> => {
     console.log(`🤖 Profils de simulation initialisés :\n ➔ R1 : ${resellersRes.rows[0].name}\n ➔ R2 : ${resellersRes.rows[1].name}`);
 
     const totalEntries = 7000;
-    await db.query('BEGIN');
+    await client.query('BEGIN');
 
     for (let i = 1; i <= totalEntries; i++) {
       const isR1 = Math.random() < 0.70;
@@ -64,23 +65,25 @@ export const runDataSimulation = async (companyId: string): Promise<void> => {
         VALUES ($1, 'FACTURE', $2, $3, $4, $5, NOW() - (random() * INTERVAL '30 days'), NOW())
         RETURNING id;
       `;
-      const docRes = await db.query(docInsertQuery, [companyId, docNumber, status, totalPrice, selectedReseller]);
+      const docRes = await client.query(docInsertQuery, [companyId, docNumber, status, totalPrice, selectedReseller]);
       const insertedDocId = docRes.rows[0].id;
 
       const itemInsertQuery = `
         INSERT INTO public.document_items (document_id, product_id, quantity, unit_price, total_price)
         VALUES ($1, $2, $3, $4, $5);
       `;
-      await db.query(itemInsertQuery, [insertedDocId, randomProduct.id, quantity, unitPrice, totalPrice]);
+      await client.query(itemInsertQuery, [insertedDocId, randomProduct.id, quantity, unitPrice, totalPrice]);
     }
 
-    await db.query('COMMIT');
+    await client.query('COMMIT');
     console.log(`🚀 [SEED SUCCESS] 7 000 transactions asymétriques injectées.`);
 
   } catch (error) {
-    await db.query('ROLLBACK');
+    await client.query('ROLLBACK');
     console.error("❌ [SEED CRITICAL ERROR] Échec de la simulation.");
     throw error;
+  } finally {
+    client.release();
   }
 };
 

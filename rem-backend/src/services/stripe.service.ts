@@ -1,13 +1,18 @@
-import Stripe from 'stripe';
 import { db } from '../config/db';
 import { createLogger } from '../config/logger';
+import { stripe } from '../config/stripe';
+import {
+  type CreditOrderOutcome,
+  applyCreditDispute,
+  closeCreditSession,
+  refundCreditCharge,
+  settleCreditSession,
+} from './financeCreditOrders.service';
 import { normalizePlan, type Plan } from './subscription.service';
 
 const logger = createLogger();
 
-export const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!, {
-  apiVersion: '2026-05-27.dahlia' as any,
-});
+export { stripe };
 
 const PRICE_VARIABLES: Record<string, Plan> = {
   STRIPE_PRICE_ENTREE: 'entrée',
@@ -48,7 +53,7 @@ export function invoiceSubscriptionId(invoice: any): string | null {
 }
 
 type Sql = { query: (text: string, params?: any[]) => Promise<any> };
-export type StripeOutcome = 'ignored' | 'unchanged' | 'granted' | 'ended';
+export type StripeOutcome = 'ignored' | 'unchanged' | 'granted' | 'ended' | CreditOrderOutcome;
 
 // The company row stays locked while Stripe is asked for the current state.
 const retrieve = (id: string): Promise<any> => stripe.subscriptions.retrieve(id, {}, { timeout: 8_000, maxNetworkRetries: 1 });
@@ -71,15 +76,32 @@ const COMPANY = `SELECT id, plan_type, chosen_plan, stripe_subscription_id, bill
 // Events arrive more than once and in any order, so an event is only a signal: what is
 // written is the subscription's current state, read from Stripe with the company locked.
 // Throws when the event has to be delivered again.
+//
+// Two separate paths: subscription events (mode "subscription", invoices) only touch the
+// subscription; payments of REM Finance credits (mode "payment") only touch credits.
 export async function processStripeEvent(event: any): Promise<StripeOutcome> {
   const object = event.data.object;
   switch (event.type) {
     case 'checkout.session.completed': {
+      if (object.mode === 'payment') return settleCreditSession(object);
       const companyId = object.client_reference_id;
       const subscriptionId = idOf(object.subscription);
       if (object.mode !== 'subscription' || !subscriptionId || !UUID.test(companyId || '')) return 'ignored';
       return withCompany('id = $1', companyId, (sql, company) => applyCheckout(sql, company, subscriptionId));
     }
+    case 'checkout.session.async_payment_succeeded':
+      return settleCreditSession(object);
+    case 'checkout.session.async_payment_failed':
+      return closeCreditSession(object, 'failed');
+    case 'checkout.session.expired':
+      return closeCreditSession(object, 'expired');
+    case 'charge.refunded':
+      return refundCreditCharge(object);
+    case 'charge.dispute.created':
+    case 'charge.dispute.closed':
+    case 'charge.dispute.funds_withdrawn':
+    case 'charge.dispute.funds_reinstated':
+      return applyCreditDispute(object.id);
     case 'invoice.paid':
     case 'invoice.payment_failed':
       return applyCurrentState(invoiceSubscriptionId(object));
@@ -103,7 +125,7 @@ async function withCompany(
   const client = await db.connect();
   try {
     await client.query('BEGIN');
-    const found = await client.query(`${COMPANY} WHERE ${where} FOR UPDATE`, [value]);
+    const found = await client.query(`${COMPANY} WHERE ${where} AND closed_at IS NULL FOR UPDATE`, [value]);
     const outcome = found.rows[0] ? await apply(client, found.rows[0]) : 'ignored';
     await client.query('COMMIT');
     return outcome;

@@ -10,6 +10,10 @@
     {
       "path": "/api/billing/flexpaie/reminders",
       "schedule": "0 7 * * *"
+    },
+    {
+      "path": "/api/fiscal/closings/run",
+      "schedule": "30 0 * * *"
     }
   ]
 }

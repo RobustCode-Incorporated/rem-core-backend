@@ -1,5 +1,7 @@
 import { Request, Response } from 'express';
 import { db } from '../config/db';
+import { withTransaction } from '../config/transaction';
+import { documentCurrencySql } from '../services/invoice.service';
 import { CREDITS_JOIN, NET_AMOUNT } from '../services/creditNote.service';
 import bcrypt from 'bcrypt';
 
@@ -24,31 +26,29 @@ export const createResellerWithAccess = async (req: Request, res: Response): Pro
     const saltRounds = 10;
     const passwordHash = await bcrypt.hash(password, saltRounds);
 
-    await db.query('BEGIN');
-
-    const userQuery = `
-      INSERT INTO public.users (company_id, first_name, last_name, email, password_hash, role, is_active)
-      VALUES ($1, $2, $3, $4, $5, 'STAFF', true)
-      RETURNING id;
-    `;
-    const userRes = await db.query(userQuery, [company_id, firstName, lastName, email, passwordHash]);
-    const userId = userRes.rows[0].id;
-
-    const resellerQuery = `
-      INSERT INTO public.resellers (id, company_id, name, email, phone, deposit_name, password_hash)
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
-      RETURNING id;
-    `;
-    const fullName = `${firstName} ${lastName}`;
-    await db.query(resellerQuery, [userId, company_id, fullName, email, phone, deposit_name, passwordHash]);
-
-    await db.query('COMMIT');
+    const userId = await withTransaction(async (client) => {
+      const created = await client.query(
+        `INSERT INTO public.users (company_id, first_name, last_name, email, password_hash, role, is_active)
+         VALUES ($1, $2, $3, $4, $5, 'STAFF', true) RETURNING id`,
+        [company_id, firstName, lastName, email, passwordHash]
+      );
+      const id = created.rows[0].id as string;
+      await client.query(
+        `INSERT INTO public.resellers (id, company_id, name, email, phone, deposit_name, password_hash)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [id, company_id, `${firstName} ${lastName}`, email, phone, deposit_name, passwordHash]
+      );
+      return id;
+    });
     res.status(201).json({ success: true, message: "Revendeur créé avec succès.", userId });
 
   } catch (error: any) {
-    await db.query('ROLLBACK');
+    if (error?.code === '23505') {
+      res.status(409).json({ success: false, code: 'EMAIL_TAKEN', message: 'Cet e-mail est déjà utilisé.' });
+      return;
+    }
     console.error("❌ [CONTROLLER ERROR] createResellerWithAccess :", error);
-    res.status(500).json({ success: false, message: "Erreur lors de la création.", details: error.message });
+    res.status(500).json({ success: false, message: "Erreur lors de la création." });
   }
 };
 
@@ -130,13 +130,15 @@ export const getResellerPerformance = async (req: Request, res: Response): Promi
     const financialsQuery = `
       SELECT 
         d.type,
-        d.status, 
+        d.status,
+        ${documentCurrencySql} AS currency,
         SUM(${NET_AMOUNT})::float as total_revenue, 
         COUNT(*) FILTER (WHERE cr.credited = 0 OR ${NET_AMOUNT} > 0)::int as total_invoices
       FROM public.documents d
+      JOIN public.companies co ON co.id = d.company_id
       ${CREDITS_JOIN}
       WHERE d.reseller_id = $1 AND d.company_id = $2
-      GROUP BY d.type, d.status
+      GROUP BY 1, 2, 3
     `;
     const financialsRes = await db.query(financialsQuery, [resellerId, companyId]);
 
@@ -177,19 +179,28 @@ export const getMyStock = async (req: Request, res: Response): Promise<void> => 
   }
 
   try {
-    const query = `
+    // The till reads this list. An administrator sells from the central depot; every other account has its own.
+    const query = user.role === 'ADMIN' ? `
+      SELECT id, stock_quantity AS quantity, min_stock_alert AS min_threshold, id AS product_id, name AS product_name,
+             selling_price, currency
+      FROM public.products
+      WHERE company_id = $1
+      ORDER BY name
+    ` : `
       SELECT 
         rs.id,
         rs.quantity,
         rs.min_threshold,
         rs.product_id,
-        p.name as product_name
+        p.name as product_name,
+        p.selling_price,
+        p.currency
       FROM public.reseller_stocks rs
       JOIN public.products p ON rs.product_id = p.id
       WHERE rs.reseller_id = $1
     `;
     
-    const result = await db.query(query, [user.id]);
+    const result = await db.query(query, [user.role === 'ADMIN' ? user.companyId : user.id]);
     
     // 🛠️ CORRECTION : Calcul et injection des données pour les donuts de stock optimal par marchandise
     const formattedData = result.rows.map(row => {
@@ -220,6 +231,8 @@ export const getMyStock = async (req: Request, res: Response): Promise<void> => 
         percentage: percentage,             // 👈 Requis pour le Donut
         stock_status: stockStatus,           // 👈 Requis pour le Donut (CRITICAL, WARNING, OPTIMAL)
         product_id: row.product_id,
+        selling_price: row.selling_price,
+        currency: row.currency,
         products: { 
           name: row.product_name 
         } 

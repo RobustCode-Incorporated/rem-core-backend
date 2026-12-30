@@ -21,10 +21,10 @@ export async function refreshFlexpaieAccess(companyId: string): Promise<void> {
 // every business request: a session opened before the subscription ended stops working.
 export async function hasAccess(companyId: string): Promise<boolean> {
   const r = await db.query(
-    `SELECT plan_type IS NOT DISTINCT FROM 'unlimited'
+    `SELECT closed_at IS NULL AND (plan_type IS NOT DISTINCT FROM 'unlimited'
             OR CASE WHEN billing_provider = 'flexpaie'
                     THEN COALESCE(COALESCE(paid_until, trial_ends_at AT TIME ZONE 'UTC') > now(), false)
-                    ELSE COALESCE(is_premium, false) END AS access
+                    ELSE COALESCE(is_premium, false) END) AS access
        FROM companies WHERE id = $1`,
     [companyId],
   );

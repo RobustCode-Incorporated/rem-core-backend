@@ -19,7 +19,6 @@ import {
   updateResellerLocation // 👈 AJOUTÉ : Importation de la méthode de mise à jour GPS
 } from '../controllers/resellers.controller'; 
 import { requireAuth } from '../middlewares/auth.middleware'; 
-import { idempotencyMiddleware } from '../middlewares/idempotency.middleware'; 
 
 const router = Router();
 
@@ -96,7 +95,7 @@ router.get('/credit-notes/:id', requireAuth, getCreditNoteDocument);
 
 /**
  * @route   POST /api/sales/documents
- * @desc    Création d'un devis ou d'une facture multi-tenant sécurisée
+ * @desc    Création d'un devis ou d'une facture multi-tenant sécurisée (X-Idempotency-Key : une seule fois)
  * @access  Protégé (Requiert une session active et un Token JWT valide)
  */
 router.post('/documents', requireAuth, createSalesDocument);
@@ -110,7 +109,7 @@ router.post('/clients', requireAuth, createClient);
 
 /**
  * @route   POST /api/sales/retail-checkout
- * @desc    Encaissement direct et déduction de stock immédiate depuis la caisse QuickSale.vue
+ * @desc    Encaissement direct et déduction de stock immédiate depuis la caisse QuickSale.vue (X-Idempotency-Key : une seule fois)
  * @access  Protégé (Requiert une session active et un Token JWT valide)
  */
 router.post('/retail-checkout', requireAuth, processRetailCheckout);
@@ -125,9 +124,9 @@ router.patch('/documents/:id/status', requireAuth, updateDocumentStatus);
 /**
  * @route   POST /api/sales/sync
  * @desc    Synchronisation Offline-First depuis l'application mobile (Gère l'idempotence)
- * @access  Protégé (Requiert Token JWT valide + clé d'idempotence X-Idempotency-Key dans les headers)
+ * @access  Protégé (Requiert Token JWT valide ; X-Idempotency-Key facultatif : un nouvel envoi rend la première réponse)
  */
-router.post('/sync', requireAuth, idempotencyMiddleware, syncOfflineDocument);
+router.post('/sync', requireAuth, syncOfflineDocument);
 
 /**
  * @route   PUT /api/sales/restock/validate/:id

@@ -48,7 +48,7 @@ export const getCreditNoteDocument = handle("Erreur lors de la lecture de l'avoi
   res.status(200).json({ success: true, data: await getCreditNote(user, req.params.id) });
 });
 
-const day = (value: unknown): string | null => {
+export const day = (value: unknown): string | null => {
   if (value === undefined || value === '') return null;
   const ok = typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value))
     && new Date(value).toISOString().startsWith(value);

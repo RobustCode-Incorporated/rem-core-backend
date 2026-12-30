@@ -2,10 +2,13 @@ import { Request, Response } from 'express';
 import { randomBytes, timingSafeEqual } from 'crypto';
 import { waitUntil } from '@vercel/functions';
 import { createLogger } from '../config/logger';
+import { afterCheckoutError, settleForgottenPayments } from '../services/flexpaiePending.service';
+import { purgeIdempotency } from '../services/idempotency.service';
 import { db } from '../config/db';
 import {
   ALLOWED_MONTHS,
   FlexCurrency,
+  FlexpaieConfig,
   checkTransaction,
   flexpaieConfig,
   flexpaiePrices,
@@ -18,6 +21,7 @@ import {
 } from '../services/flexpaie.service';
 import { normalizePlan, refreshFlexpaieAccess } from '../services/subscription.service';
 import { apiPublicUrl } from '../services/oauth.service';
+import { creditPurchase } from '../services/financeCredits.service';
 
 const logger = createLogger();
 const TRIAL_DAYS = 30;
@@ -46,7 +50,7 @@ async function trialEligible(companyId: string): Promise<boolean> {
     `SELECT c.trial_ends_at IS NULL AND c.stripe_subscription_id IS NULL AND c.paid_until IS NULL
             AND c.plan_type IS DISTINCT FROM 'unlimited'
             AND c.billing_provider IS DISTINCT FROM 'stripe'
-            AND NOT EXISTS (SELECT 1 FROM subscription_payments p WHERE p.company_id = c.id AND p.status = 'paid')
+            AND NOT EXISTS (SELECT 1 FROM subscription_payments p WHERE p.company_id = c.id AND p.status = 'paid' AND p.product = 'subscription')
             AS eligible
        FROM companies c WHERE c.id = $1`,
     [companyId],
@@ -58,6 +62,7 @@ async function trialEligible(companyId: string): Promise<boolean> {
 export const billingOverview = async (req: Request, res: Response): Promise<void> => {
   const { companyId } = session(req);
   try {
+    if (flexpaieConfig()) await settleForgottenPayments(companyId, verifyAndSettle);
     await refreshFlexpaieAccess(companyId);
     const c = await db.query(
       `SELECT country, currency, plan_type, chosen_plan, is_premium, billing_provider,
@@ -127,6 +132,15 @@ export const startFlexpaieTrial = async (req: Request, res: Response): Promise<v
   }
 };
 
+export const PHONE_ERROR = 'Numéro mobile money invalide (format 243 suivi de 9 chiffres).';
+
+// Payment method and mobile money number of a checkout body.
+export function paymentMethodFrom(body: any): { method: 'mobile' | 'card' | null; phone: string | null; phoneInvalid: boolean } {
+  const method = body?.method === 'card' ? 'card' : body?.method === 'mobile' ? 'mobile' : null;
+  const phone = method === 'mobile' ? normalizeCongoPhone(body?.phone) : null;
+  return { method, phone, phoneInvalid: method === 'mobile' && !phone };
+}
+
 // POST /api/billing/flexpaie/checkout  { plan, months, currency, method, phone? }
 export const flexpaieCheckout = async (req: Request, res: Response): Promise<void> => {
   const { companyId, role, id: userId } = session(req);
@@ -144,16 +158,15 @@ export const flexpaieCheckout = async (req: Request, res: Response): Promise<voi
   const plan = normalizePlan(req.body?.plan);
   const months = Number(req.body?.months || 1);
   const currency = String(req.body?.currency || 'USD').toUpperCase() as FlexCurrency;
-  const method = req.body?.method === 'card' ? 'card' : req.body?.method === 'mobile' ? 'mobile' : null;
+  const { method, phone, phoneInvalid } = paymentMethodFrom(req.body);
   const table = prices[currency];
 
   if (!plan || !method || !ALLOWED_MONTHS.includes(months) || !table) {
     res.status(400).json({ error: 'Plan, durée, devise ou moyen de paiement invalide.' });
     return;
   }
-  const phone = method === 'mobile' ? normalizeCongoPhone(req.body?.phone) : null;
-  if (method === 'mobile' && !phone) {
-    res.status(400).json({ error: 'Numéro mobile money invalide (format 243 suivi de 9 chiffres).' });
+  if (phoneInvalid) {
+    res.status(400).json({ error: PHONE_ERROR });
     return;
   }
 
@@ -177,53 +190,119 @@ export const flexpaieCheckout = async (req: Request, res: Response): Promise<voi
     }
 
     const amount = formatAmount(periodAmount(table[plan], months, currency), currency);
-    const reference = newReference();
-    await db.query(
-      `INSERT INTO subscription_payments (company_id, reference, plan, months, amount, currency, method, phone, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-      [companyId, reference, plan, months, amount, currency, method, phone, userId],
-    );
-
-    const back = (outcome: string) => `${frontendUrl()}/billing?flexpaie=${outcome}&ref=${reference}`;
-    const answer = await requestPayment(config, {
-      method,
-      reference,
+    const started = await startFlexpaiePayment(config, {
+      companyId,
+      userId,
+      plan,
+      months,
       amount,
       currency,
-      phone: phone || undefined,
-      callbackUrl: `${apiPublicUrl()}/api/webhooks/flexpaie`,
-      approveUrl: back('approved'),
-      cancelUrl: back('cancelled'),
-      declineUrl: back('declined'),
+      method,
+      phone,
+      returnPath: '/billing?',
     });
-
-    if (answer.code !== '0' || !answer.orderNumber) {
-      await db.query(`UPDATE subscription_payments SET status = 'failed', settled_at = now() WHERE reference = $1`, [reference]);
-      logger.warn({ reference, message: answer.message }, '[FLEXPAIE] Requête refusée');
-      res.status(502).json({ error: answer.message || 'FlexPaie a refusé la demande de paiement.' });
-      return;
-    }
-    await db.query('UPDATE subscription_payments SET order_number = $2 WHERE reference = $1', [reference, answer.orderNumber]);
-    logger.info({ companyId, reference, method, amount, currency }, '[FLEXPAIE] Paiement demandé');
-
-    res.status(201).json({ reference, method, amount, currency, url: method === 'card' ? answer.url : undefined });
+    res.status(started.status).json(started.body);
   } catch (error) {
     logger.error(error, '[FLEXPAIE] Demande de paiement impossible');
-    res.status(502).json({ error: 'FlexPaie est injoignable pour le moment. Réessayez dans un instant.' });
+    const answer = await afterCheckoutError(companyId, error);
+    res.status(answer.status).json(answer.body);
   }
 };
 
+export interface StartPayment {
+  companyId: string;
+  userId: string;
+  plan: string; // subscription plan, or credit pack id
+  months: number | null; // null for a credit pack
+  amount: string; // already formatted for FlexPaie
+  currency: FlexCurrency;
+  method: 'mobile' | 'card';
+  phone: string | null;
+  // Start of the card return URL, before "flexpaie=…&ref=…": '/billing?' or '/billing?tab=finance&'.
+  returnPath: string;
+  product?: 'subscription' | 'finance_credits';
+  credits?: number;
+}
+
+// Records the payment attempt and asks FlexPaie for it (mobile push or card page).
+// Shared by the subscription checkout and the REM Finance credit checkout.
+// Throws when FlexPaie cannot be reached; the caller answers 502.
+export async function startFlexpaiePayment(
+  config: FlexpaieConfig,
+  p: StartPayment,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const reference = newReference();
+  if (p.product === 'finance_credits') {
+    await db.query(
+      `INSERT INTO subscription_payments
+         (company_id, reference, plan, months, amount, currency, method, phone, created_by, product, credits)
+       VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, 'finance_credits', $9)`,
+      [p.companyId, reference, p.plan, p.amount, p.currency, p.method, p.phone, p.userId, p.credits],
+    );
+  } else {
+    await db.query(
+      `INSERT INTO subscription_payments (company_id, reference, plan, months, amount, currency, method, phone, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [p.companyId, reference, p.plan, p.months, p.amount, p.currency, p.method, p.phone, p.userId],
+    );
+  }
+
+  const back = (outcome: string) => `${frontendUrl()}${p.returnPath}flexpaie=${outcome}&ref=${reference}`;
+  const answer = await requestPayment(config, {
+    method: p.method,
+    reference,
+    amount: p.amount,
+    currency: p.currency,
+    phone: p.phone || undefined,
+    callbackUrl: `${apiPublicUrl()}/api/webhooks/flexpaie`,
+    approveUrl: back('approved'),
+    cancelUrl: back('cancelled'),
+    declineUrl: back('declined'),
+  });
+
+  if (answer.code !== '0' || !answer.orderNumber) {
+    await db.query(`UPDATE subscription_payments SET status = 'failed', settled_at = now() WHERE reference = $1`, [reference]);
+    logger.warn({ reference, message: answer.message }, '[FLEXPAIE] Requête refusée');
+    return { status: 502, body: { error: answer.message || 'FlexPaie a refusé la demande de paiement.' } };
+  }
+  await db.query('UPDATE subscription_payments SET order_number = $2 WHERE reference = $1', [reference, answer.orderNumber]);
+  logger.info(
+    { companyId: p.companyId, reference, method: p.method, amount: p.amount, currency: p.currency, product: p.product || 'subscription' },
+    '[FLEXPAIE] Paiement demandé',
+  );
+  return {
+    status: 201,
+    body: {
+      reference,
+      method: p.method,
+      amount: p.amount,
+      currency: p.currency,
+      url: p.method === 'card' ? answer.url : undefined,
+    },
+  };
+}
+
 // Asks FlexPaie for the real state of a payment and applies it once.
 // Returns the payment's status after the check.
-export async function verifyAndSettle(reference: string): Promise<string> {
+// callbackOrder: order number given by a callback, for a payment whose request got no answer. It is only a
+// clue: it is used when FlexPaie itself confirms that this order carries our reference.
+export async function verifyAndSettle(reference: string, callbackOrder?: string): Promise<string> {
   const config = flexpaieConfig();
   const found = await db.query('SELECT * FROM subscription_payments WHERE reference = $1', [reference]);
   const payment = found.rows[0];
   if (!payment) return 'unknown';
-  if (payment.status !== 'pending' || !payment.order_number || !config) return payment.status;
+  const orderNumber: string | undefined = payment.order_number || callbackOrder;
+  if (payment.status !== 'pending' || !orderNumber || !config) return payment.status;
 
-  const tx = await checkTransaction(config, payment.order_number);
+  const tx = await checkTransaction(config, orderNumber);
   if (!tx.found) return 'pending';
+  if (!payment.order_number) {
+    if (tx.reference !== payment.reference) {
+      logger.error({ reference }, '[FLEXPAIE] Callback ignoré : ce numéro de commande appartient à un autre paiement');
+      return 'pending';
+    }
+    await db.query('UPDATE subscription_payments SET order_number = $2 WHERE reference = $1 AND order_number IS NULL', [reference, orderNumber]);
+  }
   const status = STATUS_BY_CODE[tx.status || ''] || 'pending';
   if (status === 'pending') return 'pending';
 
@@ -248,7 +327,14 @@ export async function verifyAndSettle(reference: string): Promise<string> {
         RETURNING company_id, plan, months`,
       [reference, status, tx.channel || null, tx.amountCustomer ?? null],
     );
-    if (moved.rowCount && status === 'paid') {
+    if (moved.rowCount && status === 'paid' && payment.product === 'finance_credits') {
+      // REM Finance credit pack: credits only, the subscription (paid_until, plan) is not touched.
+      const { company_id } = moved.rows[0];
+      const credits = Number(payment.credits);
+      if (!Number.isInteger(credits) || credits <= 0) throw new Error(`Paiement ${reference} sans nombre de jetons`);
+      await creditPurchase(client, company_id, reference, credits, String(payment.plan));
+      logger.info({ reference, company_id, credits }, '[FLEXPAIE] Paiement confirmé, jetons REM Finance crédités');
+    } else if (moved.rowCount && status === 'paid') {
       const { company_id, plan, months } = moved.rows[0];
       // Months are added after whatever access is already paid or still on trial.
       await client.query(
@@ -311,13 +397,14 @@ export const flexpaieWebhook = async (req: Request, res: Response): Promise<void
     }
   }
   const reference = typeof req.body?.reference === 'string' ? req.body.reference : '';
+  const order = /^[\w-]{1,80}$/.test(String(req.body?.orderNumber ?? '')) ? String(req.body.orderNumber) : undefined;
   res.status(200).json({ received: true });
   if (!reference) return;
   // The check runs after the 200. On Vercel a function can be frozen once the
   // response is sent: waitUntil keeps it alive until the check is done
   // (outside Vercel it does nothing and the promise simply runs on).
   waitUntil(
-    verifyAndSettle(reference)
+    verifyAndSettle(reference, order)
       .then((status) => logger.info({ reference, status }, '[FLEXPAIE] Callback traité'))
       .catch((error) => logger.error(error, '[FLEXPAIE] Callback : vérification impossible')),
   );
@@ -325,7 +412,7 @@ export const flexpaieWebhook = async (req: Request, res: Response): Promise<void
 
 // The scheduler's secret, as sent by the request: header X-Cron-Secret (POST,
 // external schedulers) or Authorization: Bearer <CRON_SECRET> (GET, Vercel Cron).
-function cronAuthorized(given: string): boolean {
+export function cronAuthorized(given: string): boolean {
   const secret = process.env.CRON_SECRET;
   if (!secret || secret.length < 16 || !given) return false;
   const a = Buffer.from(given);
@@ -333,7 +420,7 @@ function cronAuthorized(given: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function bearerToken(req: Request): string {
+export function bearerToken(req: Request): string {
   const match = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization || ''));
   return match ? match[1].trim() : '';
 }
@@ -359,6 +446,7 @@ export const cronRenewalReminders = async (req: Request, res: Response): Promise
 };
 
 async function runRenewalReminders(res: Response): Promise<void> {
+  await purgeIdempotency().catch((error) => logger.error(error, '[MAINTENANCE] Purge impossible'));
   try {
     const due = await db.query(
       `WITH ends AS (
@@ -400,7 +488,7 @@ async function sendReminderEmail(to: string, firstName: string | null, companyNa
   const key = process.env.RESEND_API_KEY;
   const from = process.env.BILLING_FROM_EMAIL;
   const when = daysLeft === 0 ? "aujourd'hui" : `dans ${daysLeft} jours`;
-  const subject = `REM — votre accès ${companyName} se termine ${when}`;
+  const subject = `REM : votre accès ${companyName} se termine ${when}`;
   const text =
     `Bonjour ${firstName || ''},\n\n` +
     `L'accès de ${companyName} à Robust Enterprise Management se termine ${when}.\n` +

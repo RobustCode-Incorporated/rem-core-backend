@@ -8,6 +8,7 @@
     "start": "node dist/app.js",
     "dev": "ts-node-dev --respawn --transpile-only src/app.ts",
     "seed": "ts-node --transpile-only src/scripts/seed.ts",
+    "fiscal:archive": "ts-node --transpile-only src/scripts/fiscal-archive.ts",
     "test": "jest"
   },
   "dependencies": {

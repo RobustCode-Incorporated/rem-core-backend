@@ -11,6 +11,7 @@ app.use('/api/auth', authRouter);
 jest.mock('../src/config/db', () => ({
   db: {
     query: jest.fn(),
+    connect: jest.fn(),
     end: jest.fn(), // Ajout du mock pour la fonction de fermeture
   },
 }));
@@ -22,6 +23,8 @@ const mockedDbEnd = jest.mocked(db.end);
 describe('🔒 Suite de Tests - Authentification (TDD)', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    // The account is created in one transaction, on a single connection.
+    jest.mocked(db.connect).mockResolvedValue({ query: mockedDbQuery, release: jest.fn() } as never);
   });
 
   // Nettoyage final : Fermeture propre des connexions asynchrones à la fin de la suite de tests

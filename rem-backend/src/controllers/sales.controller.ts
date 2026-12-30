@@ -1,8 +1,10 @@
 import { Request, Response } from 'express';
 import { db } from '../config/db';
 import { createLogger } from '../config/logger';
-import { randomBytes } from 'crypto';
 import { HttpError, withTransaction } from '../config/transaction';
+import { runOnce } from '../services/idempotency.service';
+import { reference, restockReference } from '../services/reference';
+import { returnStock, takeStock } from '../services/stock.service';
 import {
   SaleLine, canBeInvoiced, documentCurrencySql, getInvoice, issueIfPossible, issueInvoice, loadCompany, loadProductLine, priceSale, saveSale,
 } from '../services/invoice.service';
@@ -11,31 +13,8 @@ import { CREDITS_JOIN, NET_AMOUNT, createCreditNote, parseCreditNote } from '../
 
 const logger = createLogger();
 
-/**
- * Logique de décrémentation intelligente (Hub-and-Spoke)
- */
-const updateInventory = async (client: any, productId: string, quantity: number, user: any, companyId: string) => {
-  if (user.role === 'STAFF') {
-    // Décrémentation du stock revendeur
-    await client.query(
-      `UPDATE public.reseller_stocks 
-       SET quantity = quantity - $1 
-       WHERE reseller_id = $2 AND product_id = $3`,
-      [quantity, user.id, productId]
-    );
-  } else {
-    // Décrémentation du stock central Admin
-    await client.query(
-      `UPDATE public.products 
-       SET stock_quantity = stock_quantity - $1 
-       WHERE id = $2 AND company_id = $3`,
-      [quantity, productId, companyId]
-    );
-  }
-};
-
-/** Internal reference of a document (the legal number is invoice_number, given when the invoice is issued). */
-const reference = (prefix: string) => `${prefix}-${Date.now().toString().slice(-6)}${randomBytes(2).toString('hex').toUpperCase()}`;
+/** Sold by an administrator from the central depot. An older sale without a recorded seller is not presented as one. */
+const CENTRAL_TILL = "(d.reseller_id IS NULL AND d.seller_id IS NOT NULL AND d.type::text <> 'RESTOCK_REQUEST')";
 
 const text = (value: unknown, max: number): string | null => {
   const t = typeof value === 'string' ? value.trim().slice(0, max) : '';
@@ -54,7 +33,13 @@ function sendError(res: Response, error: any, fallback: string) {
 // NEW: ENCAISSEMENT DIRECT CAISSE / VENTE AU DÉTAIL (QuickSale)
 // ==========================================
 export const processRetailCheckout = async (req: Request, res: Response): Promise<void> => {
-  const user = (req as any).user; // Le revendeur connecté (STAFF)
+  // Un revendeur vend depuis son dépôt ; un administrateur, à la caisse centrale, depuis le dépôt central.
+  const user = (req as any).user;
+  if (!['ADMIN', 'STAFF'].includes(user.role)) {
+    res.status(403).json({ success: false, message: "Votre compte n'a pas accès à la caisse." });
+    return;
+  }
+  const resellerId: string | null = user.role === 'STAFF' ? user.id : null;
   // The company comes from the token only; client.company_id in the body is ignored.
   const companyId = user.companyId as string;
   const { client: buyer, items } = req.body;
@@ -68,10 +53,10 @@ export const processRetailCheckout = async (req: Request, res: Response): Promis
     name, phone: text(buyer.phone, 50), email: text(buyer.email, 255), address: text(buyer.address, 500), tax_id: taxId(buyer.tax_id),
   };
 
-  logger.info({ resellerId: user.id, companyId }, `[REM CAISSE] Début de transaction vente directe au détail.`);
+  logger.info({ sellerId: user.id, role: user.role, companyId }, `[REM CAISSE] Début de transaction vente directe au détail.`);
 
   try {
-    const sale = await withTransaction(async (client) => {
+    const { status, body: sale } = await runOnce(req, 'sales.retail-checkout', async (client) => {
       const company = await loadCompany(client, companyId);
 
       // 1. Client existant de cette entreprise (même nom, et même n° fiscal s'il est donné), sinon création
@@ -99,36 +84,30 @@ export const processRetailCheckout = async (req: Request, res: Response): Promis
         clientId = created.rows[0].id;
       }
 
-      // 2. Déduction du stock du revendeur. Toujours dans le même ordre de produits :
-      // deux ventes simultanées ne peuvent pas se bloquer mutuellement.
+      // 2. Articles et prix
       const lines: SaleLine[] = [];
       for (const item of [...items].sort((a, b) => String(a?.product_id).localeCompare(String(b?.product_id)))) {
-        const line = await loadProductLine(client, companyId, item?.product_id, item?.quantity);
-        const stock = await client.query(
-          `UPDATE public.reseller_stocks SET quantity = quantity - $1, updated_at = NOW()
-            WHERE reseller_id = $2 AND product_id = $3 AND quantity >= $1`,
-          [line.quantity, user.id, line.productId]
-        );
-        if (!stock.rowCount) throw new HttpError(409, `Stock insuffisant au dépôt : ${line.name}.`);
-        lines.push(line);
+        lines.push(await loadProductLine(client, companyId, item?.product_id, item?.quantity));
       }
 
       // 3. Vente payée immédiatement, montants figés, puis facture si l'identité légale est complète
       const priced = priceSale(lines, company, 'SALE');
       const docNumber = reference('CASH');
       const docRes = await client.query(
-        `INSERT INTO public.documents (company_id, reseller_id, client_id, type, number, status, total_amount)
-         VALUES ($1, $2, $3, 'SALE', $4, 'PAID', $5) RETURNING id`,
-        [companyId, user.id, clientId, docNumber, priced.total]
+        `INSERT INTO public.documents (company_id, reseller_id, client_id, type, number, status, total_amount, seller_id)
+         VALUES ($1, $2, $3, 'SALE', $4, 'PAID', $5, $6) RETURNING id`,
+        [companyId, resellerId, clientId, docNumber, priced.total, user.id]
       );
       const documentId = docRes.rows[0].id as string;
+      // Déduction du stock : le dépôt du revendeur, ou le dépôt central pour l'administrateur. En rupture, tout est annulé.
+      await takeStock(client, companyId, resellerId, lines, { kind: 'SALE', actorId: user.id, documentId });
       await saveSale(client, documentId, lines, priced, company);
       const invoice = await issueIfPossible(client, companyId, documentId, customer);
-      return { documentId, totalAmount: priced.total, currency: priced.currency, invoiceNumber: invoice.invoiceNumber ?? null };
+      return { status: 201, body: { documentId, totalAmount: priced.total, currency: priced.currency, invoiceNumber: invoice.invoiceNumber ?? null } };
     });
 
     logger.info({ documentId: sale.documentId }, `[REM CAISSE SUCCESS] Vente au détail encaissée et stock déduit.`);
-    res.status(201).json({ success: true, message: "Vente encaissée avec succès", ...sale });
+    res.status(status).json({ success: true, message: "Vente encaissée avec succès", ...sale });
   } catch (error: any) {
     logger.error(error, `[REM CAISSE ERROR] Échec de la vente au détail.`);
     sendError(res, error, "Erreur lors du traitement de la vente.");
@@ -152,7 +131,7 @@ export const createSalesDocument = async (req: Request, res: Response): Promise<
   }
 
   try {
-    const created = await withTransaction(async (client) => {
+    const { status: httpStatus, body: created } = await runOnce(req, 'sales.documents', async (client) => {
       const company = await loadCompany(client, companyId);
 
       // A customer or reseller of another company does not exist here.
@@ -174,24 +153,30 @@ export const createSalesDocument = async (req: Request, res: Response): Promise<
       }
       const priced = priceSale(lines, company, type);
 
-      const prefix = type === 'QUOTE' ? 'DEVIS' : type === 'RESTOCK_REQUEST' ? 'RESTOCK' : 'FACT';
+      const number = type === 'RESTOCK_REQUEST' ? restockReference() : reference(type === 'QUOTE' ? 'DEVIS' : 'FACT');
       const docRes = await client.query(
-        `INSERT INTO documents (company_id, client_id, type, number, status, total_amount, reseller_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
-        [companyId, clientId || null, type, reference(prefix), status, priced.total, finalResellerId]
+        `INSERT INTO documents (company_id, client_id, type, number, status, total_amount, reseller_id, seller_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+        [companyId, clientId || null, type, number, status, priced.total, finalResellerId, user.id]
       );
       const docId = docRes.rows[0].id as string;
       await saveSale(client, docId, lines, priced, company);
 
       if (status === 'PAID') {
-        for (const line of lines) await updateInventory(client, line.productId, line.quantity, user, companyId);
+        // A sale assigned to a reseller is the reseller's: it takes the goods where a cancellation or a credit note puts
+        // them back, in the reseller's depot. Everything else an administrator records leaves the central depot.
+        const depot = user.role !== 'STAFF' && type === 'RESTOCK_REQUEST' ? null : finalResellerId;
+        await takeStock(client, companyId, depot, lines, { kind: type === 'RESTOCK_REQUEST' ? 'TRANSFER' : 'SALE', actorId: user.id, documentId: docId });
       }
       const invoice = status === 'PAID' && canBeInvoiced(type) ? await issueIfPossible(client, companyId, docId) : null;
-      return { documentId: docId, totalAmount: Number(priced.total), currency: priced.currency, invoiceNumber: invoice?.invoiceNumber ?? null };
+      return {
+        status: 201,
+        body: { documentId: docId, totalAmount: Number(priced.total), currency: priced.currency, invoiceNumber: invoice?.invoiceNumber ?? null },
+      };
     });
 
     logger.info({ docId: created.documentId }, "[REM SALES SUCCESS] Document créé avec succès au selling_price");
-    res.status(201).json({ message: 'Document enregistré avec succès', ...created });
+    res.status(httpStatus).json({ message: 'Document enregistré avec succès', ...created });
   } catch (error: any) {
     logger.error(error, '[REM SALES ERROR] Échec de la transaction');
     sendError(res, error, 'Erreur lors du calcul ou de la transaction.');
@@ -282,49 +267,31 @@ export const updateDocumentStatus = async (req: Request, res: Response): Promise
         throw new HttpError(409, 'Cette facture est entièrement créditée : rien ne reste à payer.', 'ALREADY_CREDITED');
       }
 
-      if (oldStatus === 'DRAFT' && newStatus === 'PAID') {
+      const goods = itemsRes.rows.map((i) => ({ productId: i.product_id as string | null, quantity: i.quantity as number }));
+      // Goods leave the depot when a document becomes paid, and come back when it stops being paid.
+      if (newStatus === 'PAID') {
         if (type === 'RESTOCK_REQUEST') {
-          for (const item of itemsRes.rows) {
-            if (!item.product_id) continue;
-            await client.query(`UPDATE public.products SET stock_quantity = stock_quantity - $1 WHERE id = $2 AND company_id = $3`, [item.quantity, item.product_id, companyId]);
-            if (resellerId) {
-              await client.query(`
-                INSERT INTO public.reseller_stocks (reseller_id, product_id, quantity)
-                VALUES ($1, $2, $3) ON CONFLICT (reseller_id, product_id) 
-                DO UPDATE SET quantity = public.reseller_stocks.quantity + EXCLUDED.quantity
-              `, [resellerId, item.product_id, item.quantity]);
-            }
-          }
+          const why = { kind: 'TRANSFER' as const, actorId: user.id, documentId: id };
+          await takeStock(client, companyId, null, goods, why);
+          if (resellerId) await returnStock(client, companyId, resellerId, goods, why);
         } else {
-          for (const item of itemsRes.rows) {
-            if (!item.product_id) continue;
-            if (resellerId) {
-              await client.query(`UPDATE public.reseller_stocks SET quantity = quantity - $1 WHERE reseller_id = $2 AND product_id = $3`, [item.quantity, resellerId, item.product_id]);
-            } else {
-              await client.query(`UPDATE public.products SET stock_quantity = stock_quantity - $1 WHERE id = $2 AND company_id = $3`, [item.quantity, item.product_id, companyId]);
-            }
-          }
+          await takeStock(client, companyId, resellerId, goods, { kind: 'SALE', actorId: user.id, documentId: id });
         }
       }
 
-      else if (oldStatus === 'PAID' && newStatus === 'CANCELLED') {
+      else if (oldStatus === 'PAID') {
         if (type === 'RESTOCK_REQUEST') {
-          for (const item of itemsRes.rows) {
-            if (!item.product_id) continue;
-            if (resellerId) {
-              await client.query(`UPDATE public.reseller_stocks SET quantity = quantity - $1 WHERE reseller_id = $2 AND product_id = $3`, [item.quantity, resellerId, item.product_id]);
-            }
-            await client.query(`UPDATE public.products SET stock_quantity = stock_quantity + $1 WHERE id = $2 AND company_id = $3`, [item.quantity, item.product_id, companyId]);
+          const why = { kind: 'TRANSFER_CANCELLED' as const, actorId: user.id, documentId: id };
+          // Same order of depots as an approval: central, then reseller. A refusal undoes both.
+          await returnStock(client, companyId, null, goods, why);
+          if (resellerId) {
+            await takeStock(client, companyId, resellerId, goods, why).catch((error) => {
+              if (error?.code !== 'OUT_OF_STOCK') throw error;
+              throw new HttpError(409, `Annulation impossible : le revendeur n'a plus tous ces articles. ${error.message}`, 'RESTOCK_SOLD');
+            });
           }
         } else {
-          for (const item of itemsRes.rows) {
-            if (!item.product_id) continue;
-            if (resellerId) {
-              await client.query(`UPDATE public.reseller_stocks SET quantity = quantity + $1 WHERE reseller_id = $2 AND product_id = $3`, [item.quantity, resellerId, item.product_id]);
-            } else {
-              await client.query(`UPDATE public.products SET stock_quantity = stock_quantity + $1 WHERE id = $2 AND company_id = $3`, [item.quantity, item.product_id, companyId]);
-            }
-          }
+          await returnStock(client, companyId, resellerId, goods, { kind: 'SALE_CANCELLED', actorId: user.id, documentId: id });
         }
       }
 
@@ -346,9 +313,10 @@ export const updateDocumentStatus = async (req: Request, res: Response): Promise
 export const syncOfflineDocument = async (req: Request, res: Response): Promise<void> => {
   const { id, type, number, status, totalAmount, items } = req.body;
   const companyId = (req as any).user?.companyId;
+  const done = { status: 201, body: { success: true, message: 'Synchronisé avec succès' } };
 
   try {
-    await withTransaction(async (client) => {
+    const answer = await runOnce(req, 'sales.sync', async (client) => {
       const lines = Array.isArray(items) ? items : [];
       // An issued invoice is frozen: the phone can only report its payment. It is never cancelled or reopened from here.
       const known = (await client.query(
@@ -362,7 +330,7 @@ export const syncOfflineDocument = async (req: Request, res: Response): Promise<
           if (Number(known.credited) > 0 && Number(known.due) === 0) throw new HttpError(409, 'Cette facture est entièrement créditée.', 'ALREADY_CREDITED');
           await client.query("UPDATE documents SET status = 'PAID', updated_at = NOW() WHERE id = $1", [id]);
         }
-        return;
+        return done;
       }
 
       // The id comes from the phone: it must never reach a document of another company.
@@ -387,8 +355,9 @@ export const syncOfflineDocument = async (req: Request, res: Response): Promise<
           VALUES ($1, $2, $3, $4, $5);
         `, [id, item.product_id || item.productId, item.quantity, item.unit_price || item.unitPrice || 0, item.total_price || item.totalPrice || 0]);
       }
-    });
-    res.status(201).json({ success: true, message: 'Synchronisé avec succès' });
+      return done;
+    }, { keyIsDocument: true });
+    res.status(answer.status).json(answer.body);
   } catch (error) {
     logger.error(error, '[REM SYNC ERROR]');
     sendError(res, error, 'Erreur lors de la synchronisation.');
@@ -454,11 +423,13 @@ export const getSalesDocuments = async (req: Request, res: Response): Promise<vo
     const dataQuery = `
       SELECT d.id, d.number, d.invoice_number, d.type, d.status, ${NET_AMOUNT} AS total_amount,
              d.total_amount AS original_amount, cr.credited AS credited_amount, cr.notes AS credit_notes, ${documentCurrencySql} AS currency, d.created_at, 
-             c.name as client_name, r.name as reseller_name, r.deposit_name as depot_name
+             c.name as client_name, r.name as reseller_name, r.deposit_name as depot_name,
+             ${CENTRAL_TILL} AS central_till, NULLIF(concat_ws(' ', s.first_name, s.last_name), '') AS seller_name
       FROM documents d
       JOIN companies co ON co.id = d.company_id
       LEFT JOIN clients c ON d.client_id = c.id
       LEFT JOIN public.resellers r ON d.reseller_id = r.id
+      LEFT JOIN public.users s ON s.id = d.seller_id AND s.company_id = d.company_id
       ${CREDITS_JOIN}
       ${queryConditions} 
       ORDER BY d.created_at DESC 
