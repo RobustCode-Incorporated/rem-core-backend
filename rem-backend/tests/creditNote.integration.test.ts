@@ -62,6 +62,8 @@ suite('Avoirs sur un vrai PostgreSQL', () => {
     await sql.query(`CREATE SCHEMA ${schema}; SET search_path TO ${schema}`);
     const read = (f: string) => readFileSync(path.join(__dirname, f), 'utf8').replace(/public\./g, '');
     await sql.query(read('fixtures/base-schema.sql'));
+    await sql.query(read('../migrations/008_sale_seller.sql'));
+    await sql.query(read('../migrations/009_stock_movements.sql'));
     await sql.query(read('../migrations/004_legal_invoices.sql'));
     const migration = read('../migrations/005_credit_notes.sql');
     await sql.query(migration);
@@ -334,7 +336,7 @@ suite('Avoirs sur un vrai PostgreSQL', () => {
     expect(sum((await request(app).get('/api/sales').set('Authorization', admin('rev'))).body)).toBe(250);
     expect(Number((await get('/analytics/products', admin('rev'))).data[0].total_revenue)).toBe(250);
     const perf = (await get(`/sales/resellers/${ids.rev_STAFF}/performance`, admin('rev'))).analytics;
-    expect(perf.financials).toEqual([{ type: 'SALE', status: 'PAID', total_revenue: 250, total_invoices: 2 }]);
+    expect(perf.financials).toEqual([{ type: 'SALE', status: 'PAID', currency: expect.any(String), total_revenue: 250, total_invoices: 2 }]);
     expect(perf.topProducts).toEqual([{ product_name: 'p1', units_sold: 3 }]);
   });
 

@@ -10,11 +10,15 @@ import { salesRouter } from './routes/sales.routes';
 import { authRouter } from './routes/auth.routes';
 import { resellerRouter } from './routes/reseller.routes';
 import analyticsRoutes from './routes/analytics.routes';
+import { stockRouter } from './routes/stock.routes';
 import { routeRouter } from './routes/route.routes';
 import { billingRouter } from './routes/billing.routes';
 import { companyRouter } from './routes/company.routes';
 import { CREDITS_JOIN, NET_AMOUNT } from './services/creditNote.service';
 import { parseRate } from './services/companyLegal.service';
+import { runOnce } from './services/idempotency.service';
+import { recordInitialStock } from './services/stock.service';
+import { HttpError } from './config/transaction';
 import { flexpaieWebhook } from './controllers/flexpaie.controller';
 
 // Import des contrôleurs Stripe
@@ -62,6 +66,7 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 // Données métier : réservées aux entreprises dont l'accès est ouvert (402 sinon).
 app.use(['/api/sales', '/api/resellers', '/api/analytics', '/api/products'], requireActiveCompany);
 app.use('/api/sales', salesRouter); 
+app.use('/api/products', stockRouter); // Entrées, corrections et historique du stock central
 app.use('/api/auth', authRouter);
 app.use('/api/resellers', resellerRouter);
 app.use('/api/analytics', analyticsRoutes);
@@ -94,6 +99,11 @@ app.get('/api/products', requireAuth, async (req: Request, res: Response): Promi
 
 // Création d'un produit
 app.post('/api/products', requireAuth, async (req: Request, res: Response): Promise<void> => {
+  // The catalogue and the central stock belong to the administrator: a reseller asks for a restock instead.
+  if ((req as any).user.role !== 'ADMIN') {
+    res.status(403).json({ error: "Seul l'administrateur ajoute des produits au catalogue.", code: 'FORBIDDEN' });
+    return;
+  }
   const { name, purchasePrice, sellingPrice, stockQuantity, minStockAlert, currency, vatRate } = req.body;
   const company_id = (req as any).user.companyId as string;
   // Empty = VAT rate of the company.
@@ -102,15 +112,34 @@ app.post('/api/products', requireAuth, async (req: Request, res: Response): Prom
     res.status(400).json({ error: 'Taux de TVA invalide.' });
     return;
   }
+  const isNumber = (v: unknown) => v !== '' && v !== null && Number.isFinite(Number(v)) && Number(v) >= 0;
+  if (typeof name !== 'string' || !name.trim() || !isNumber(purchasePrice) || !isNumber(sellingPrice)) {
+    res.status(400).json({ error: 'Indiquez le nom du produit, son prix d’achat et son prix de vente.' });
+    return;
+  }
+
+  // Whole units; empty = none yet.
+  if (stockQuantity !== undefined && stockQuantity !== null && !(isNumber(stockQuantity) && Number.isInteger(Number(stockQuantity)))) {
+    res.status(400).json({ error: 'Quantité en stock invalide.' });
+    return;
+  }
 
   try {
-    const result = await db.query(
+    const { status, body } = await runOnce(req, 'products', async (client) => {
+      const product = (await client.query(
       `INSERT INTO products (name, purchase_price, selling_price, stock_quantity, min_stock_alert, currency, company_id, vat_rate) 
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
       [name, purchasePrice, sellingPrice, stockQuantity, minStockAlert, currency, company_id, vat]
-    );
-    res.status(201).json(result.rows[0]);
+      )).rows[0];
+      await recordInitialStock(client, company_id, product.id, product.stock_quantity ?? 0, (req as any).user.id);
+      return { status: 201, body: product };
+    });
+    res.status(status).json(body);
   } catch (error) {
+    if (error instanceof HttpError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
     logger.error(error, 'Erreur lors de la création du produit');
     res.status(500).json({ error: 'Erreur interne lors de la création.' });
   }

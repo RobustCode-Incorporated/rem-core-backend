@@ -6,6 +6,7 @@ import {
   DEFAULT_EXEMPTION_MENTION, LEGAL_COLUMNS, SUGGESTED_RATES, guessCountry, missingLegalFields, parseLegalSettings, parseLogo, parseRate,
 } from '../services/companyLegal.service';
 import { loadCompany } from '../services/invoice.service';
+import { COUNTRY_CODES, countryCode } from '../services/country.service';
 
 const logger = createLogger();
 const session = (req: Request) => (req as any).user as { id: string; companyId: string; role: string };
@@ -23,7 +24,7 @@ async function settingsPayload(companyId: string) {
     ? (await db.query('SELECT data_url FROM company_logos WHERE id = $1 AND company_id = $2', [c.legal_logo_id, companyId])).rows[0]?.data_url
     : null;
   return {
-    company: { name: c.name, country: c.country, currency: c.currency, suggested_country: guessCountry(c.country) },
+    company: { name: c.name, country: c.country, currency: c.currency, suggested_country: guessCountry(c.country), country_code: countryCode(c.country) },
     settings: { ...Object.fromEntries(LEGAL_COLUMNS.map((k) => [k, c[k] ?? null])), logo: logo || null },
     missing: missingLegalFields(c),
     rates: SUGGESTED_RATES,
@@ -54,7 +55,10 @@ export const getLegalSettings = async (req: Request, res: Response): Promise<voi
 export const updateLegalSettings = async (req: Request, res: Response): Promise<void> => {
   if (!isAdmin(req, res)) return;
   const { companyId } = session(req);
-  const { values, errors } = parseLegalSettings(req.body);
+  // The settings now send the ISO country: the legal form (CD, BE or other) follows from it.
+  const country = COUNTRY_CODES.includes(req.body?.country) ? (req.body.country as string) : null;
+  const legalCountry = country && (['CD', 'BE'].includes(country) ? country : 'ZZ');
+  const { values, errors } = parseLegalSettings(legalCountry ? { ...req.body, legal_country: legalCountry } : req.body);
   const logoSent = req.body?.logo !== undefined;
   const logo = req.body?.logo ? parseLogo(req.body.logo) : null;
   if (logo && 'error' in logo) errors.logo = logo.error;
@@ -66,6 +70,7 @@ export const updateLegalSettings = async (req: Request, res: Response): Promise<
     await withTransaction(async (client) => {
       const columns = LEGAL_COLUMNS.map((c, i) => `${c} = $${i + 2}`).join(', ');
       await client.query(`UPDATE companies SET ${columns}, updated_at = now() WHERE id = $1`, [companyId, ...LEGAL_COLUMNS.map((c) => values[c])]);
+      if (country) await client.query('UPDATE companies SET country = $2 WHERE id = $1', [companyId, country]);
       if (!logoSent) return;
       let logoId: string | null = null;
       if (logo && 'dataUrl' in logo) {

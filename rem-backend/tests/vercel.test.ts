@@ -66,7 +66,8 @@ describe('GET /api/billing/flexpaie/reminders (Vercel Cron)', () => {
     const res = await request(app).get('/api/billing/flexpaie/reminders').set('Authorization', `Bearer ${CRON}`);
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ companiesReminded: 0 });
-    expect(mockedQuery).toHaveBeenCalledTimes(1);
+    // The cleaning of old idempotency rows, then the search for companies to remind.
+    expect(mockedQuery).toHaveBeenCalledTimes(2);
   });
 
   it('refuse un mauvais secret, un secret absent ou l’en-tête X-Cron-Secret', async () => {

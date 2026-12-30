@@ -12,8 +12,9 @@ async function runSeeder() {
 
   logger.info('[REM SEEDER] Début du repuplement synchronisé (Users + Resellers)...');
 
+  const client = await db.connect(); // BEGIN and COMMIT need one connection
   try {
-    await db.query('BEGIN');
+    await client.query('BEGIN');
 
     // ==========================================
     // 1. INJECTION DES CLIENTS B2B
@@ -27,7 +28,7 @@ async function runSeeder() {
         ($1, 'Établissements Mwamba & Fils', 'mwamba@gmail.com', '+243820000003', '45 Avenue Kenda, Lubumbashi', NOW())
       RETURNING id;
     `;
-    const clientRes = await db.query(clientQuery, [companyId]);
+    const clientRes = await client.query(clientQuery, [companyId]);
     const clientIds = clientRes.rows.map(r => r.id);
 
     // ==========================================
@@ -43,7 +44,7 @@ async function runSeeder() {
         ($1, 'Lait en Poudre Premium 1kg', 7.10, 11.20, 200, 30, 'USD', NOW())
       RETURNING id, selling_price;
     `;
-    const productRes = await db.query(productQuery, [companyId]);
+    const productRes = await client.query(productQuery, [companyId]);
     const products = productRes.rows;
 
     // ==========================================
@@ -66,7 +67,7 @@ async function runSeeder() {
         VALUES ($1, $2, $3, $4, $5, 'STAFF', true, NOW())
         RETURNING id;
       `;
-      const userRes = await db.query(userInsertQuery, [companyId, r.first, r.last, r.email, mockPasswordHash]);
+      const userRes = await client.query(userInsertQuery, [companyId, r.first, r.last, r.email, mockPasswordHash]);
       const newUserId = userRes.rows[0].id;
 
       // B. Insertion dans la table métier 'resellers' liée par l'ID ou les infos
@@ -76,7 +77,7 @@ async function runSeeder() {
         RETURNING id;
       `;
       const fullName = `${r.first} ${r.last}`;
-      const resellerRes = await db.query(resellerInsertQuery, [
+      const resellerRes = await client.query(resellerInsertQuery, [
         newUserId, // Partage de l'UUID pour un alignement d'index parfait
         companyId, 
         fullName, 
@@ -96,12 +97,12 @@ async function runSeeder() {
     // ==========================================
     logger.info("[REM SEEDER] Génération de l'historique des ventes...");
     
-    const doc1 = await db.query(`
+    const doc1 = await client.query(`
       INSERT INTO public.documents (company_id, client_id, reseller_id, type, number, status, total_amount, created_at)
       VALUES ($1, $2, $3, 'FACTURE', 'FACT-260001', 'PAID', 161.50, NOW() - INTERVAL '2 days') RETURNING id;
     `, [companyId, clientIds[0], resellerIds[0]]);
 
-    const doc2 = await db.query(`
+    const doc2 = await client.query(`
       INSERT INTO public.documents (company_id, client_id, reseller_id, type, number, status, total_amount, created_at)
       VALUES ($1, $2, $3, 'FACTURE', 'FACT-260002', 'SENT', 83.00, NOW() - INTERVAL '1 day') RETURNING id;
     `, [companyId, clientIds[1], resellerIds[1]]);
@@ -111,25 +112,25 @@ async function runSeeder() {
     // ==========================================
     logger.info('[REM SEEDER] Liaison des articles aux documents...');
     
-    await db.query(`
+    await client.query(`
       INSERT INTO public.document_items (document_id, product_id, quantity, unit_price, total_price)
       VALUES 
         ($1, $2, 5, $3, 120.00), 
         ($1, $4, 5, $5, 41.50);
     `, [doc1.rows[0].id, products[0].id, products[0].selling_price, products[2].id, products[2].selling_price]);
 
-    await db.query(`
+    await client.query(`
       INSERT INTO public.document_items (document_id, product_id, quantity, unit_price, total_price)
       VALUES 
         ($1, $2, 2, $3, 19.00), 
         ($1, $4, 4, $5, 64.00);
     `, [doc2.rows[0].id, products[1].id, products[1].selling_price, products[0].id, products[0].selling_price]);
 
-    await db.query('COMMIT');
+    await client.query('COMMIT');
     logger.info('🎯 [REM SEEDER SUCCESS] Base de données et accès utilisateurs repuplés avec succès !');
 
   } catch (error) {
-    await db.query('ROLLBACK');
+    await client.query('ROLLBACK');
     logger.error(error, '❌ [REM SEEDER CRITICAL ERROR] Échec du seeding, rollback appliqué.');
   } finally {
     process.exit(0);

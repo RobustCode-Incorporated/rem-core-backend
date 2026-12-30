@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { countryCode } from './country.service';
 
 export type LegalCountry = 'CD' | 'BE' | 'ZZ';
 
@@ -46,12 +47,8 @@ export const LEGAL_COLUMNS = [
 
 /** Free-text country typed at sign-up → code. Only a suggestion: the settings store the real choice. */
 export function guessCountry(country: string | null | undefined): LegalCountry | null {
-  const c = String(country || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
-  if (!c) return null;
-  if (/^(be|bel|belgi(que|um|e))$/.test(c)) return 'BE';
-  if (/^(cd|cod|rdc|drc|r\.d\.c\.?|congo[- ]kinshasa)$/.test(c)) return 'CD';
-  if (/congo/.test(c) && /democrati/.test(c)) return 'CD';
-  return null;
+  const code = countryCode(country);
+  return code === 'CD' || code === 'BE' ? code : null;
 }
 
 /** Belgian enterprise number: 10 digits, the last two are 97 minus the first eight modulo 97. */

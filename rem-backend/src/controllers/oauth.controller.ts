@@ -5,6 +5,7 @@ import { createLogger } from '../config/logger';
 import { db } from '../config/db';
 import { jwtSecret } from '../config/jwt';
 import { buildSession } from '../services/session.service';
+import { countryCode } from '../services/country.service';
 import {
   OAuthProfile,
   authorizeUrl,
@@ -271,7 +272,7 @@ export const completeOAuthSignup = async (req: Request, res: Response): Promise<
     }
     const company = await client.query(
       'INSERT INTO companies (name, country, currency) VALUES ($1, $2, $3) RETURNING id',
-      [name, countryName, selectedCurrency],
+      [name, countryCode(countryName) ?? countryName, selectedCurrency],
     );
     const user = await client.query(
       `INSERT INTO users (company_id, first_name, last_name, email, password_hash, role)
