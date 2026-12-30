@@ -11,7 +11,7 @@ REM ERP est le seul vendeur et tient le seul journal. Les autres entreprises uti
 
 ## Qui est compté
 
-`creditMarket()` (`src/services/financeCredits.service.ts`) applique la première règle vraie :
+`creditMarket()` (`src/services/financeCredits.service.ts`) donne le marché de l'entreprise, par la première règle vraie :
 
 1. `companies.legal_country = 'BE'` → `EUR` ;
 2. `companies.country`, normalisé (minuscules, sans accents ni ponctuation), désigne la RDC (`rdc`, `rd congo`, `drc`, `cd`, `cod`, `congo kinshasa`, `republique democratique du congo`, `democratic republic of the congo`, `democratic republic of congo`), ou `companies.currency = 'CDF'` → `CD` ;
@@ -20,6 +20,40 @@ REM ERP est le seul vendeur et tient le seul journal. Les autres entreprises uti
 5. sinon : pas comptée.
 
 « Congo » seul (ou Congo-Brazzaville) n'est pas compté. À savoir : la règle 4 compte **toute** entreprise en euros, donc aussi une entreprise française.
+
+Avoir un marché ne suffit pas : `isMetered()` décide si l'entreprise est comptée **en ce moment**.
+
+| Marché | Comptée quand |
+|---|---|
+| `EUR` | l'achat par carte est ouvert **pour cette entreprise** (clés Stripe, prix, vendeur valide, règle de TVA qui lui convient). Rien à acheter : rien n'est compté. Une identité légale incomplète ne ferme pas l'achat. |
+| `CD` | toujours, sauf si `FINANCE_DRC_METERING_PAUSED=true`. Ne dépend d'aucun réglage de l'euro. |
+
+Tant qu'une entreprise n'est pas comptée :
+
+- usage libre, jamais bloqué (ni 402 à la consommation, ni 402 au lien vers REM Finance) ;
+- aucun jeton de bienvenue, aucun débit, aucune expiration inscrite ; un solde existant n'est pas touché ;
+- une action débitée avant et qui échoue est quand même remboursée, et un paiement déjà lancé est quand même crédité (et facturé pour la carte) ;
+- la page facturation annonce la gratuité, le solde conservé et les factures ; rien n'est en vente.
+
+Quand le comptage commence ou reprend, il repart du solde existant, et les 20 jetons de bienvenue sont accordés s'ils ne l'ont jamais été. Ouvrir et fermer plusieurs fois ne les donne jamais deux fois.
+
+À savoir :
+
+- la validité de 12 mois continue de courir pendant une pause : un solde dont la date est passée expire à la reprise ;
+- les règles de `FINANCE_INVOICE_SELLER` doivent se terminer par une règle sans condition : un client en euros qu'aucune règle ne couvre ne peut rien acheter, donc utilise REM Finance gratuitement ;
+- une erreur de saisie dans les réglages de l'euro rend l'usage gratuit en euros au lieu de bloquer les clients ; elle est inscrite dans les journaux.
+
+## Réglage « RDC ouverte et gratuite, Belgique fermée »
+
+| Variable | Valeur |
+|---|---|
+| `FINANCE_DRC_METERING_PAUSED` (ERP) | `true` |
+| `FINANCE_PACK_PRICES_EUR_TTC`, `FINANCE_INVOICE_SELLER` (ERP) | absentes |
+| `ERP_SSO_SECRET` (ERP et `foa-api`) | la même valeur des deux côtés, déjà en place |
+| `ERP_LINK_REQUIRED` (`foa-api`) | absente |
+| `FINANCE_METER_SECRET` (ERP et `foa-api`) | facultative à ce stade. Absente de `foa-api` : REM Finance n'interroge pas l'ERP. Présente des deux côtés : tout reste gratuit, mais une action payante est refusée si l'ERP est injoignable. |
+
+Commencer à compter la RDC, quand un vrai paiement FlexPaie a réussi : vérifier `FINANCE_METER_SECRET` des deux côtés, puis supprimer `FINANCE_DRC_METERING_PAUSED` (ou `false`) et redéployer l'ERP. Ouvrir la Belgique plus tard : événements Stripe, puis `FINANCE_INVOICE_SELLER` et `FINANCE_PACK_PRICES_EUR_TTC` ; le comptage suit de lui-même.
 
 ## Règles
 
@@ -42,7 +76,7 @@ Paiement FlexPaie (mobile money ou carte), en USD ou en CDF. Base : 50 jetons pa
 | `business` — Business | 25 $ | 57 000 FC | 1 500 | +20 % |
 | `entreprise` — Entreprise | 50 $ | 114 000 FC | 3 125 | +25 % |
 
-La grille est une constante du code : `FINANCE_CREDIT_PACKS` dans `src/services/financeCredits.service.ts`.
+La grille est une constante du code : `FINANCE_CREDIT_PACKS` dans `src/services/financePacks.ts`.
 
 ## Prix en euros
 
@@ -55,7 +89,7 @@ Les packs contiennent les mêmes jetons qu'en RDC. **Aucun prix en euros n'est �
 - Un pack absent de l'objet n'est pas vendu.
 - Une seule entrée invalide (pack inconnu, montant hors de 0,50 à 10 000 €, plus de deux décimales) ferme tout l'achat par carte et inscrit une erreur dans les journaux.
 - L'achat est aussi fermé si `STRIPE_SECRET_KEY` ou `STRIPE_WEBHOOK_SECRET` manque, si `FINANCE_INVOICE_SELLER` est absent ou invalide, ou si aucune de ses règles ne s'applique au client (voir « Factures des achats par carte »).
-- Achat fermé : `packs: []`, `paymentEnabled: false`, aucun prix envoyé ni affiché, et le checkout répond `503` `CARD_NOT_AVAILABLE`.
+- Achat fermé : les entreprises en euros ne sont pas comptées (voir « Qui est compté »), `packs: []`, `paymentEnabled: false`, aucun prix envoyé ni affiché, et le checkout répond `503` `CARD_NOT_AVAILABLE`.
 - Le prix de la grille comprend la TVA. Ce que le client paie dépend du régime configuré : l'API envoie le montant réellement dû.
 - Le bonus affiché est calculé sur les prix en euros, par rapport au plus petit pack en vente.
 
@@ -115,8 +149,8 @@ Corps : `{"erpCompanyId", "idempotencyKey"}`
 
 ## Routes de la page facturation (session utilisateur)
 
-- `GET /api/billing/finance-credits` : `metered`, `balance`, `expiresAt`, `currency`, `packs`, `welcomeCredits`, `validityMonths`, `canPurchase` (administrateur), `paymentEnabled`, `history` (20 derniers mouvements).
-- `POST /api/billing/finance-credits/checkout` `{pack, currency: USD|CDF, method: mobile|card, phone?}` — administrateur uniquement ; refusé (400) aux entreprises non comptées. Ce qui suit vaut pour la RDC ; pour l'euro, voir « Achat par carte ». Crée une ligne `subscription_payments` avec `product = 'finance_credits'`, `plan = <pack>`, `credits`, `months = NULL`, et renvoie la même forme que le paiement d'abonnement (`reference`, `method`, `amount`, `currency`, `url` pour la carte).
+- `GET /api/billing/finance-credits` : `metered`, `paused` (l'entreprise a un marché mais n'est pas comptée en ce moment), `balance`, `expiresAt`, `currency`, `packs`, `welcomeCredits`, `validityMonths`, `canPurchase` (administrateur), `paymentEnabled`, `history` (20 derniers mouvements).
+- `POST /api/billing/finance-credits/checkout` `{pack, currency: USD|CDF, method: mobile|card, phone?}` — administrateur uniquement ; refusé (400) aux entreprises sans marché, et `409` `METERING_PAUSED` pendant la pause de la RDC. Ce qui suit vaut pour la RDC ; pour l'euro, voir « Achat par carte ». Crée une ligne `subscription_payments` avec `product = 'finance_credits'`, `plan = <pack>`, `credits`, `months = NULL`, et renvoie la même forme que le paiement d'abonnement (`reference`, `method`, `amount`, `currency`, `url` pour la carte).
 - Suivi : `GET /api/billing/flexpaie/payments/:reference` (le même que pour l'abonnement). Retours carte : `FRONTEND_URL/billing?tab=finance&flexpaie=approved|cancelled|declined&ref=…`.
 - À la confirmation FlexPaie (callback ou suivi), une ligne `purchase` de référence `pay:<référence>` crédite les jetons et l'expiration passe à maintenant + 12 mois. L'abonnement (`paid_until`, plan) n'est pas modifié.
 
@@ -224,6 +258,10 @@ Administrateur seulement, limité à son entreprise :
 
 Une organisation ouverte directement dans REM Finance n'a pas d'entreprise ERP, donc pas de compteur. REM Finance envoie l'utilisateur vers `FRONTEND_URL/finance-link?state=…`. Un administrateur de l'entreprise ERP confirme ; `POST /api/auth/finance-handoff` avec `linkState` renvoie alors une URL `/sso/erp/link#token=…`, dont le jeton signé porte l'état (`link_state`). REM Finance vérifie l'état et enregistre le lien. Voir l'ADR-009 de REM Finance.
 
+## Jeton de liaison ERP → REM Finance
+
+`POST /api/auth/finance-handoff` signe, dans `company` : `id`, `name`, et `country`, `currency`, `legal_country` tels qu'ils sont dans l'ERP (absents s'ils sont vides). REM Finance s'en sert pour choisir la comptabilité d'une nouvelle entreprise ; une version qui ne les connaît pas les ignore. `metered` dit si l'entreprise est comptée en ce moment.
+
 ## Données
 
 - `finance_credit_ledger` : journal en ajout seul (`welcome`, `purchase`, `consume`, `refund`, `expire`, `adjust`, `reversal`), `reference` unique.
@@ -237,6 +275,7 @@ Une organisation ouverte directement dans REM Finance n'a pas d'entreprise ERP, 
 | Variable | Où | Rôle |
 |---|---|---|
 | `FINANCE_METER_SECRET` | ERP (Vercel + Render) **et** REM Finance (`foa-api`) | Secret partagé, au moins 32 caractères (par exemple `openssl rand -hex 32`). Différent de `JWT_SECRET` et de `ERP_SSO_SECRET`. |
+| `FINANCE_DRC_METERING_PAUSED` | ERP (Vercel + Render) | `true` : la RDC n'est pas comptée. Absente, vide ou `false` : comptée. Toute autre valeur est ignorée, avec une erreur dans les journaux. |
 | `FINANCE_PACK_PRICES_EUR_TTC` | ERP (Vercel + Render) | Prix des packs en euros, TVA comprise. Absent : pas d'achat par carte. |
 | `FINANCE_INVOICE_SELLER` | ERP (Vercel + Render) | Vendeur et règles de TVA des factures de jetons (JSON). Absent ou invalide : pas d'achat par carte. |
 | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | ERP | Déjà utilisées par l'abonnement. |
@@ -251,7 +290,9 @@ Sur le point de terminaison existant `/api/webhooks/stripe`, en plus de ceux de 
 
 1. Appliquer `migrations/002_finance_credits.sql` sur la base de production, **après la 004** (la 005 est déjà en place ; l'ordre entre elles est sans importance) (additive et rejouable).
 2. Déployer le backend ERP, puis le frontend ERP.
-3. Ajouter les événements Stripe, puis définir `FINANCE_INVOICE_SELLER` (validé par le comptable) et `FINANCE_PACK_PRICES_EUR_TTC`, et vérifier un achat, sa facture, et son avoir après remboursement.
-4. **Seulement ensuite**, définir `FINANCE_METER_SECRET` sur l'ERP et sur `foa-api`. Dans l'ordre inverse, une entreprise belge reliée épuiserait ses jetons de bienvenue sans pouvoir en acheter.
+3. RDC : si FlexPaie ne fonctionne pas encore, définir `FINANCE_DRC_METERING_PAUSED=true` **avant** le déploiement de l'étape 2.
+4. Définir `FINANCE_METER_SECRET` sur l'ERP et sur `foa-api`. L'ordre avec l'euro n'a plus d'importance : rien n'est compté en euros tant que rien n'est en vente.
 5. Déployer REM Finance.
 6. En dernier, quand la liaison a été vérifiée : `ERP_LINK_REQUIRED=true` sur REM Finance.
+
+Belgique, quand elle ouvre : ajouter les événements Stripe, puis définir `FINANCE_INVOICE_SELLER` (validé par le comptable) et `FINANCE_PACK_PRICES_EUR_TTC`, et vérifier un achat, sa facture, et son avoir après remboursement. `ERP_LINK_REQUIRED` ne s'active qu'après cette ouverture.

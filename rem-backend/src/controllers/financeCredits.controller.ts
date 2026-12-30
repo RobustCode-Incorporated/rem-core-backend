@@ -8,6 +8,7 @@ import {
   WELCOME_CREDITS,
   consume,
   creditMarket,
+  drcMeteringPaused,
   financeCreditLinks,
   findPack,
   getStatus,
@@ -15,7 +16,8 @@ import {
   packPrice,
   refund,
 } from '../services/financeCredits.service';
-import { creditOrderStatus, euroOffer, openCreditCheckout } from '../services/financeCreditOrders.service';
+import { creditOrderStatus, openCreditCheckout } from '../services/financeCreditOrders.service';
+import { euroOffer } from '../services/financeEuroOffer.service';
 import { CustomerRow, getCreditInvoice, listCreditInvoices, loadCustomer } from '../services/financeInvoices.service';
 import { PHONE_ERROR, paymentMethodFrom, startFlexpaiePayment } from './flexpaie.controller';
 
@@ -152,6 +154,8 @@ export const financeCreditsOverview = async (req: Request, res: Response): Promi
     const euro = customer && euroOffer(customer);
     res.json({
       metered: status.metered,
+      // Free for now: this market is counted, but not today. A balance already there is kept.
+      paused: status.market !== null && !status.metered,
       balance: status.balance,
       expiresAt: status.expiresAt,
       currency: status.currency,
@@ -163,8 +167,8 @@ export const financeCreditsOverview = async (req: Request, res: Response): Promi
       tax: euro ? euro.tax : null,
       missingIdentity: euro ? euro.missing : [],
       canPurchase: role === 'ADMIN',
-      paymentEnabled: euro ? euro.open : Boolean(flexpaieConfig()),
-      history: status.metered ? await history(companyId, 20) : [],
+      paymentEnabled: euro ? euro.open : status.metered && Boolean(flexpaieConfig()),
+      history: status.market ? await history(companyId, 20) : [],
     });
   } catch (error) {
     logger.error(error, '[FINANCE-CREDITS] Aperçu impossible');
@@ -281,6 +285,11 @@ export const financeCreditsCheckout = async (req: Request, res: Response): Promi
   if (market === 'EUR') return cardCheckout(res, companyId, userId, company, req.body);
   if (market === null) {
     res.status(400).json({ error: "Pour votre entreprise, REM Finance est inclus : il n'y a rien à acheter." });
+    return;
+  }
+
+  if (drcMeteringPaused()) {
+    res.status(409).json({ code: 'METERING_PAUSED', error: "REM Finance est gratuit pour l'instant : il n'y a rien à acheter." });
     return;
   }
 

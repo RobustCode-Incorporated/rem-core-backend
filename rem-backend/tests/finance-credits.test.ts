@@ -48,6 +48,7 @@ interface Company {
   name: string;
   country: string | null;
   currency: string | null;
+  legal_country?: string | null;
   finance_credits: number;
   finance_credits_expire_at: Date | null;
   paid_until: Date | null;
@@ -149,7 +150,7 @@ async function fakeQuery(sql: string, p: any[] = []): Promise<any> {
   if (sql.startsWith('SELECT country, currency, legal_country')) return one(c ? [{ country: c.country, currency: c.currency }] : []);
   if (sql.includes('FROM users u JOIN companies c')) {
     const company = companies.get(p[1]);
-    return one(company ? [{ id: p[0], email: 'a@b.cd', first_name: 'Awa', last_name: 'Diop', role: handoffRole, company_id: p[1], company_name: company.name, country: company.country, currency: company.currency }] : []);
+    return one(company ? [{ id: p[0], email: 'a@b.cd', first_name: 'Awa', last_name: 'Diop', role: handoffRole, company_id: p[1], company_name: company.name, country: company.country, currency: company.currency, legal_country: company.legal_country ?? null }] : []);
   }
   if (sql.includes('INSERT INTO subscription_payments')) {
     const credits = sql.includes("'finance_credits'");
@@ -236,8 +237,21 @@ afterEach(() => {
   fetchSpy.mockRestore();
   delete process.env.FINANCE_METER_SECRET;
   delete process.env.ERP_SSO_SECRET;
+  delete process.env.FINANCE_DRC_METERING_PAUSED;
+  delete process.env.FINANCE_PACK_PRICES_EUR_TTC;
+  delete process.env.FINANCE_INVOICE_SELLER;
+  delete process.env.STRIPE_WEBHOOK_SECRET;
 });
 
+// Opens the card sale for euro companies, with a fictional seller and price.
+const openEuroSale = () => {
+  process.env.STRIPE_WEBHOOK_SECRET = 'whsec_test';
+  process.env.FINANCE_PACK_PRICES_EUR_TTC = '{"mini": 7.5}';
+  process.env.FINANCE_INVOICE_SELLER = JSON.stringify({
+    name: 'Éditeur Test', address: 'Rue 1', city: 'Testville', country: 'CD', nif: 'A0000000T',
+    taxRules: [{ regime: 'none', customerPays: 'listed_price', mention: 'Test' }],
+  });
+};
 const internal = () => `Bearer ${METER}`;
 const getStatus = (id: string) => request(app).get(`/api/internal/finance-credits/${id}`).set('Authorization', internal());
 const consumeReq = (body: object) => request(app).post('/api/internal/finance-credits/consume').set('Authorization', internal()).send(body);
@@ -332,6 +346,7 @@ describe('GET /api/internal/finance-credits/:erpCompanyId', () => {
   });
 
   it('entreprise belge : comptée comme en RDC, reste lisible à solde nul, lien direct vers les jetons', async () => {
+    openEuroSale();
     expect((await getStatus(BE)).body).toMatchObject({
       metered: true,
       balance: 20,
@@ -592,8 +607,9 @@ describe('lien vers REM Finance (handoff)', () => {
     });
   });
 
-  it('jeton signé avec metered: true (RDC, euros) ou metered: false (ailleurs)', async () => {
+  it('jeton signé avec metered: true (RDC, euros en vente) ou metered: false (ailleurs)', async () => {
     process.env.ERP_SSO_SECRET = SSO;
+    openEuroSale();
     const drc = await handoff(DRC);
     expect(drc.status).toBe(200);
     const claims = jwt.verify(String(drc.body.url).split('#token=')[1], SSO, { audience: 'rem-finance', issuer: 'rem-erp' }) as any;
@@ -602,9 +618,22 @@ describe('lien vers REM Finance (handoff)', () => {
       jwt.verify(String((await handoff(id)).body.url).split('#token=')[1], SSO, { audience: 'rem-finance', issuer: 'rem-erp' }) as any;
     expect((await claimsOf(BE)).metered).toBe(true);
     expect((await claimsOf(OTHER)).metered).toBe(false);
+    delete process.env.FINANCE_PACK_PRICES_EUR_TTC;
+    expect((await claimsOf(BE)).metered).toBe(false);
+  });
+
+  it('pays et devise de l’entreprise, tels que dans l’ERP ; absents quand ils sont vides', async () => {
+    process.env.ERP_SSO_SECRET = SSO;
+    const companyOf = async (id: string) => (jwt.decode(String((await handoff(id)).body.url).split('#token=')[1]) as any).company;
+    expect(await companyOf(DRC)).toEqual({ id: DRC, name: 'Boutique Kin', country: 'RDC', currency: 'USD' });
+    companies.get(BE)!.legal_country = 'BE';
+    expect(await companyOf(BE)).toEqual({ id: BE, name: 'Atelier BXL', country: 'Belgique', currency: 'EUR', legal_country: 'BE' });
+    Object.assign(companies.get(OTHER)!, { country: null, currency: '' });
+    expect(await companyOf(OTHER)).toEqual({ id: OTHER, name: 'Shop NYC' });
   });
 
   it('une entreprise belge sans jetons entre quand même : elle garde la lecture', async () => {
+    openEuroSale();
     process.env.ERP_SSO_SECRET = SSO;
     await consumeReq({ erpCompanyId: BE, units: 20, action: 'rapport', idempotencyKey: 'drain-be-1' });
     expect((await handoff(BE)).status).toBe(200);
@@ -622,6 +651,59 @@ describe('lien vers REM Finance (handoff)', () => {
     expect((await link('x'.repeat(501))).status).toBe(400);
     handoffRole = 'STAFF';
     expect((await link('etat-signe')).status).toBe(403);
+  });
+});
+
+describe('pause du comptage en RDC (FINANCE_DRC_METERING_PAUSED)', () => {
+  const free = { ok: true, charged: 0, balance: 0, metered: false };
+  const use = (key: string, units = 5) => consumeReq({ erpCompanyId: DRC, units, action: 'document', idempotencyKey: key });
+
+  it('en pause : usage libre, rien d’accordé ni de débité ; à la reprise, 20 jetons de bienvenue', async () => {
+    process.env.ERP_SSO_SECRET = SSO;
+    process.env.FINANCE_DRC_METERING_PAUSED = ' True ';
+    expect((await getStatus(DRC)).body).toMatchObject({ metered: false, balance: 0, expiresAt: null });
+    for (let i = 0; i < 5; i++) expect((await use(`free-use-${i}`, 100)).body).toEqual(free);
+    const link = await request(app).post('/api/auth/finance-handoff').set('Authorization', userToken(DRC));
+    expect(link.status).toBe(200);
+    expect((jwt.decode(String(link.body.url).split('#token=')[1]) as any).metered).toBe(false);
+    expect(ledger.size).toBe(0);
+
+    delete process.env.FINANCE_DRC_METERING_PAUSED;
+    expect((await use('after-resume')).body).toEqual({ ok: true, charged: 5, balance: 15, metered: true });
+    expect([...ledger.values()].map((r) => r.kind)).toEqual(['welcome', 'consume']);
+  });
+
+  it('solde à zéro puis pause : plus de blocage, et le solde existant n’est pas touché', async () => {
+    process.env.ERP_SSO_SECRET = SSO;
+    await use('drain-20-credits', 20);
+    const link = () => request(app).post('/api/auth/finance-handoff').set('Authorization', userToken(DRC));
+    expect([(await link()).status, (await use('refused-1')).status]).toEqual([402, 402]);
+    process.env.FINANCE_DRC_METERING_PAUSED = 'true';
+    expect([(await link()).status, (await use('allowed-1')).status]).toEqual([200, 200]);
+    expect((await refundReq({ erpCompanyId: DRC, idempotencyKey: 'drain-20-credits' })).body).toMatchObject({ refunded: 20, balance: 20 });
+    expect(ledgerSum(DRC)).toBe(20);
+  });
+
+  it('en pause, rien à acheter : aucun paiement FlexPaie n’est lancé', async () => {
+    process.env.FINANCE_DRC_METERING_PAUSED = 'true';
+    const page = await request(app).get('/api/billing/finance-credits').set('Authorization', userToken(DRC));
+    expect(page.body).toMatchObject({ metered: false, paused: true, paymentEnabled: false, balance: 0 });
+    const buy = await request(app).post('/api/billing/finance-credits/checkout').set('Authorization', userToken(DRC)).send({ pack: 'pro', currency: 'USD', method: 'card' });
+    expect([buy.status, buy.body.code]).toEqual([409, 'METERING_PAUSED']);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, '', 'false', '0', '1', 'oui'])('valeur %p : la RDC reste comptée', async (value) => {
+    if (value !== undefined) process.env.FINANCE_DRC_METERING_PAUSED = value;
+    expect((await getStatus(DRC)).body).toMatchObject({ metered: true, balance: 20 });
+  });
+
+  it('la RDC et l’euro ne dépendent pas l’un de l’autre', async () => {
+    // DRC counted while the euro sale is closed, then the reverse.
+    expect([(await getStatus(DRC)).body.metered, (await getStatus(BE)).body.metered]).toEqual([true, false]);
+    openEuroSale();
+    process.env.FINANCE_DRC_METERING_PAUSED = 'true';
+    expect([(await getStatus(DRC)).body.metered, (await getStatus(BE)).body.metered]).toEqual([false, true]);
   });
 });
 

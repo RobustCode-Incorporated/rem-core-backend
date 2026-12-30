@@ -1,7 +1,8 @@
 // REM Finance prepaid credits ("jetons"). Two markets are metered with the same rules:
 // the DRC (packs in USD/CDF through FlexPaie) and Belgium with the other companies
 // billed in euros (packs in EUR by card, see financeCreditOrders.service.ts).
-// Everyone else uses REM Finance without counting.
+// Everyone else uses REM Finance without counting, and so does a market whose sale is
+// closed (isMetered): nobody is ever charged for what they cannot buy.
 //
 // Every movement is a row of finance_credit_ledger (append-only, unique reference)
 // and companies.finance_credits is kept equal to the sum of those rows: both are
@@ -11,46 +12,17 @@
 // logs and lets the tests recognise it.
 
 import { db } from '../config/db';
-import { FlexCurrency } from './flexpaie.service';
+import { createLogger } from '../config/logger';
+import { euroOffer } from './financeEuroOffer.service';
+import type { CustomerRow } from './financeInvoices.service';
+import { LEGAL_COLUMNS } from './companyLegal.service';
 
-export interface FinanceCreditPack {
-  id: string;
-  usd: number;
-  cdf: number;
-  credits: number;
-  bonusPercent: number;
-}
+const logger = createLogger();
 
-// Base rate: 50 credits per dollar (the Découverte pack). Larger packs add a bonus.
-const BASE_CREDITS_PER_USD = 50;
-const pack = (id: string, usd: number, cdf: number, credits: number): FinanceCreditPack => ({
-  id,
-  usd,
-  cdf,
-  credits,
-  bonusPercent: Math.round((credits / (usd * BASE_CREDITS_PER_USD) - 1) * 100),
-});
-
-export const FINANCE_CREDIT_PACKS: readonly FinanceCreditPack[] = Object.freeze([
-  pack('decouverte', 1, 2_500, 50),
-  pack('mini', 2, 4_500, 105),
-  pack('essentiel', 5, 11_500, 275),
-  pack('pro', 10, 23_000, 575),
-  pack('business', 25, 57_000, 1_500),
-  pack('entreprise', 50, 114_000, 3_125),
-]);
+export * from './financePacks';
 
 export const WELCOME_CREDITS = 20;
 export const CREDIT_VALIDITY_MONTHS = 12;
-
-export function findPack(id: unknown): FinanceCreditPack | null {
-  const key = String(id || '').trim().toLowerCase();
-  return FINANCE_CREDIT_PACKS.find((p) => p.id === key) || null;
-}
-
-export function packPrice(p: FinanceCreditPack, currency: FlexCurrency): number {
-  return currency === 'CDF' ? p.cdf : p.usd;
-}
 
 // ---------------------------------------------------------------------------
 // Who is metered
@@ -87,7 +59,8 @@ export function isDrcCompany(row: { country?: unknown; currency?: unknown } | nu
 
 const BELGIAN_NAMES = /(^| )(belgique|belgie|belgium|belgien)( |$)/;
 
-// CD: packs in USD/CDF through FlexPaie. EUR: packs in euros by card. null: not metered.
+// Where a company would buy. CD: packs in USD/CDF through FlexPaie. EUR: packs in euros by
+// card. null: nothing to buy. Whether it is counted today is isMetered.
 export type CreditMarket = 'CD' | 'EUR';
 
 export interface MarketRow {
@@ -106,6 +79,27 @@ export function creditMarket(row: MarketRow | null | undefined): CreditMarket | 
   return String(row.currency ?? '').trim().toUpperCase() === 'EUR' ? 'EUR' : null;
 }
 
+const DRC_PAUSE = 'FINANCE_DRC_METERING_PAUSED';
+
+// Explicit pause of the DRC, for as long as its credits cannot be bought. Off by default:
+// only "true" pauses, and any other word is reported rather than guessed.
+export function drcMeteringPaused(): boolean {
+  const value = (process.env[DRC_PAUSE] || '').trim().toLowerCase();
+  if (value === 'true') return true;
+  if (value && value !== 'false') logger.error(`[FINANCE-CREDITS] ${DRC_PAUSE} vaut true ou false : valeur ignorée, la RDC est comptée`);
+  return false;
+}
+
+// Whether credits are counted for this company right now. Not metered: free use, no welcome
+// credits, no ledger row, no expiry applied; an existing balance is left as it is and counts
+// again when metering resumes. Euros: only while this company can buy (euroOffer). The DRC
+// depends on its own pause and on nothing of the euro sale.
+export function isMetered(row: (MarketRow & Partial<CustomerRow>) | null | undefined): boolean {
+  const market = creditMarket(row);
+  if (market === 'CD') return !drcMeteringPaused();
+  return market === 'EUR' && euroOffer(row as CustomerRow).open;
+}
+
 // ---------------------------------------------------------------------------
 // Ledger
 
@@ -122,20 +116,17 @@ export interface CreditStatus {
   currency: string | null;
 }
 
-interface CompanyCreditRow {
+type CompanyCreditRow = CustomerRow & {
   id: string;
-  country: string | null;
-  currency: string | null;
-  legal_country?: string | null;
   finance_credits: number | string | null;
   finance_credits_expire_at: Date | string | null;
   welcomed: boolean;
-}
+};
 
 const iso = (value: Date | string | null | undefined): string | null =>
   value ? new Date(value).toISOString() : null;
 
-const COMPANY_SELECT = `SELECT c.id, c.country, c.currency, c.legal_country, c.finance_credits, c.finance_credits_expire_at,
+const COMPANY_SELECT = `SELECT c.id, c.country, c.currency, ${LEGAL_COLUMNS.map((x) => `c.${x}`).join(', ')}, c.finance_credits, c.finance_credits_expire_at,
           EXISTS (SELECT 1 FROM finance_credit_ledger l WHERE l.reference = 'welcome:' || c.id::text) AS welcomed
      FROM companies c WHERE c.id = $1`;
 
@@ -193,7 +184,7 @@ const isExpired = (row: CompanyCreditRow) =>
 // Welcome credits and expiry, applied only when needed, then the fresh row.
 async function prepare(q: Queryable, companyId: string, lock = false): Promise<CompanyCreditRow | null> {
   let row = await readCompany(q, companyId, lock);
-  if (!row || !creditMarket(row)) return row;
+  if (!row || !isMetered(row)) return row;
   let changed = false;
   if (!row.welcomed) {
     await grantWelcome(q, companyId);
@@ -209,7 +200,7 @@ async function prepare(q: Queryable, companyId: string, lock = false): Promise<C
 
 function toStatus(row: CompanyCreditRow): CreditStatus {
   const market = creditMarket(row);
-  const metered = market !== null;
+  const metered = isMetered(row);
   return {
     companyId: row.id,
     metered,
@@ -298,7 +289,7 @@ export async function consume(
     const row = await prepare(q, companyId, true);
     if (!row) return abort({ ok: false, error: 'UNKNOWN_COMPANY' });
     const balance = Number(row.finance_credits) || 0;
-    if (!creditMarket(row)) return { ok: true, charged: 0, balance, metered: false };
+    if (!isMetered(row)) return { ok: true, charged: 0, balance, metered: false };
 
     const seen = await q.query(`/* fc:seen */ SELECT company_id FROM finance_credit_ledger WHERE reference = $1`, [reference]);
     if (seen.rows[0]) {

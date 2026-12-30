@@ -55,7 +55,7 @@ beforeAll(async () => {
       created_at timestamptz DEFAULT now(), updated_at timestamptz DEFAULT now(),
       plan_type varchar DEFAULT 'entrée', chosen_plan varchar, is_premium boolean DEFAULT false,
       stripe_subscription_id varchar, trial_ends_at timestamp,
-      billing_provider varchar(20), paid_until timestamptz, renewal_reminder_sent varchar(20));
+      closed_at timestamptz, billing_provider varchar(20), paid_until timestamptz, renewal_reminder_sent varchar(20));
     ${LEGAL_COLUMNS.filter((c) => c !== 'legal_country')
       .map((c) => `ALTER TABLE companies ADD COLUMN ${c} ${c === 'vat_liable' ? 'boolean' : c === 'prices_include_vat' ? 'boolean NOT NULL DEFAULT true' : c === 'vat_rate' ? 'numeric(5, 2)' : 'varchar(250)'};`)
       .join('\n')}
@@ -228,7 +228,7 @@ describe('prix en euros', () => {
     if (value === undefined) delete process.env.FINANCE_PACK_PRICES_EUR_TTC;
     else process.env.FINANCE_PACK_PRICES_EUR_TTC = value;
     const res = await overview();
-    expect(res.body).toMatchObject({ metered: true, balance: 20, paymentProvider: 'stripe', paymentEnabled: false, packs: [] });
+    expect(res.body).toMatchObject({ metered: false, paused: true, balance: 0, paymentProvider: 'stripe', paymentEnabled: false, packs: [] });
     const buy = await checkout({ pack: 'mini' });
     expect([buy.status, buy.body.code]).toEqual([503, 'CARD_NOT_AVAILABLE']);
     expect(createSession).not.toHaveBeenCalled();
@@ -539,7 +539,7 @@ describe('facture : configuration du vendeur', () => {
     ['aucune règle pour ce client', () => seller([{ ...VAT21, customerCountry: 'ZZ' }])],
   ])('%s : achat fermé, aucun prix', async (_name, configure) => {
     configure();
-    expect((await overview()).body).toMatchObject({ paymentEnabled: false, packs: [], tax: null, missingIdentity: [] });
+    expect((await overview()).body).toMatchObject({ metered: false, paused: true, balance: 0, paymentEnabled: false, packs: [], tax: null, missingIdentity: [] });
     const buy = await checkout({ pack: 'mini' });
     expect([buy.status, buy.body.code]).toEqual([503, 'CARD_NOT_AVAILABLE']);
     expect(createSession).not.toHaveBeenCalled();
@@ -740,5 +740,59 @@ describe('consultation des factures', () => {
     const docs = await documents(o.id);
     expect(docs.map((d: any) => [d.kind, d.company_id, d.customer.name])).toEqual([['invoice', null, 'Client A SRL'], ['credit_note', null, 'Client A SRL']]);
     await expect(sql('DELETE FROM finance_credit_orders WHERE id = $1', [o.id])).rejects.toThrow();
+  });
+});
+
+describe('comptage des entreprises en euros : seulement quand la vente est ouverte', () => {
+  const closings: [string, () => void][] = [
+    ['prix', () => { delete process.env.FINANCE_PACK_PRICES_EUR_TTC; }],
+    ['vendeur', () => { delete process.env.FINANCE_INVOICE_SELLER; }],
+    ['règle pour ce client', () => { seller([{ ...VAT21, customerCountry: 'ZZ' }]); }],
+    ['webhook Stripe', () => { delete process.env.STRIPE_WEBHOOK_SECRET; }],
+  ];
+  const internalStatus = (id = A) => request(app).get(`/api/internal/finance-credits/${id}`).set('Authorization', `Bearer ${METER}`);
+  afterEach(() => { process.env.STRIPE_WEBHOOK_SECRET = WHSEC; });
+
+  it.each(closings)('sans %s : usage libre, ni jetons de bienvenue ni écriture ; puis comptage dès l’ouverture', async (_name, close) => {
+    close();
+    expect((await internalStatus()).body).toMatchObject({ metered: false, balance: 0 });
+    for (let i = 0; i < 3; i++) expect((await consume(100, `free-${i}`)).body).toEqual({ ok: true, charged: 0, balance: 0, metered: false });
+    expect(await kinds()).toEqual([]);
+    expect((await company()).finance_credits_expire_at).toBeNull();
+    process.env.STRIPE_WEBHOOK_SECRET = WHSEC;
+    process.env.FINANCE_PACK_PRICES_EUR_TTC = JSON.stringify(PRICES);
+    seller();
+    expect((await consume(5, 'first-paid')).body).toMatchObject({ charged: 5, balance: 15, metered: true });
+    expect([...(await kinds())].sort()).toEqual([['consume', -5], ['welcome', 20]]);
+  });
+
+  it('identité incomplète mais vente ouverte : comptée, elle peut acheter en la complétant', async () => {
+    await identity(A, { legal_address: null });
+    expect((await internalStatus()).body).toMatchObject({ metered: true, balance: 20 });
+  });
+
+  it('vente refermée puis rouverte, plusieurs fois : aucun jeton perdu ni offert deux fois, jamais de blocage', async () => {
+    await bought('mini');
+    await consume(5, 'before-close');
+    for (let i = 0; i < 3; i++) {
+      delete process.env.FINANCE_PACK_PRICES_EUR_TTC;
+      expect((await consume(100, `closed-${i}`)).body).toEqual({ ok: true, charged: 0, balance: 120, metered: false });
+      expect((await overview()).body).toMatchObject({ metered: false, paused: true, balance: 120 });
+      expect((await overview()).body.history).toHaveLength(3);
+      process.env.FINANCE_PACK_PRICES_EUR_TTC = JSON.stringify(PRICES);
+      expect((await internalStatus()).body).toMatchObject({ metered: true, balance: 120 });
+    }
+    expect(await kinds()).toHaveLength(3);
+  });
+
+  it('pendant la fermeture : une action échouée est rendue, un paiement en cours est crédité, les factures restent lisibles', async () => {
+    const o = await ordered('mini');
+    await consume(5, 'will-fail');
+    delete process.env.FINANCE_PACK_PRICES_EUR_TTC;
+    const back = await request(app).post('/api/internal/finance-credits/refund').set('Authorization', `Bearer ${METER}`).send({ erpCompanyId: A, idempotencyKey: 'will-fail' });
+    expect(back.body).toMatchObject({ ok: true, refunded: 5, balance: 20 });
+    await completed(o.session);
+    expect(await balance()).toBe(125);
+    expect((await invoices()).body.data).toHaveLength(1);
   });
 });

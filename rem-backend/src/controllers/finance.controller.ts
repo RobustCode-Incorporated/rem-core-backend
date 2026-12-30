@@ -3,7 +3,8 @@ import jwt from 'jsonwebtoken';
 import { randomUUID } from 'crypto';
 import { db } from '../config/db';
 import { createLogger } from '../config/logger';
-import { creditMarket, financeCreditLinks, getStatus } from '../services/financeCredits.service';
+import { LEGAL_COLUMNS } from '../services/companyLegal.service';
+import { creditMarket, financeCreditLinks, getStatus, isMetered } from '../services/financeCredits.service';
 
 const logger = createLogger();
 
@@ -22,7 +23,7 @@ export const createFinanceHandoff = async (req: Request, res: Response): Promise
   const session = (req as any).user;
   const result = await db.query(
     `SELECT u.id, u.email, u.first_name, u.last_name, u.role, c.id AS company_id, c.name AS company_name,
-            c.country, c.currency, c.legal_country
+            c.country, c.currency, ${LEGAL_COLUMNS.map((x) => `c.${x}`).join(', ')}
        FROM users u JOIN companies c ON c.id = u.company_id
       WHERE u.id = $1 AND u.company_id = $2`,
     [session?.id, session?.companyId],
@@ -51,9 +52,8 @@ export const createFinanceHandoff = async (req: Request, res: Response): Promise
 
   // DRC companies pay REM Finance with prepaid credits: no credit left, no entry. Euro
   // companies always enter: they keep reading their data, and paid actions stop.
-  const market = creditMarket(user);
-  const metered = market !== null;
-  if (market === 'CD' && !linkState) {
+  const metered = isMetered(user);
+  if (metered && creditMarket(user) === 'CD' && !linkState) {
     try {
       const status = await getStatus(user.company_id);
       if (!status || status.balance <= 0) {
@@ -76,7 +76,15 @@ export const createFinanceHandoff = async (req: Request, res: Response): Promise
       email: user.email,
       name: [user.first_name, user.last_name].filter(Boolean).join(' '),
       role: user.role,
-      company: { id: user.company_id, name: user.company_name },
+      // Country and currency as they are in the ERP: REM Finance chooses the books of a new
+      // company with them. Left out when empty; older versions of REM Finance ignore them.
+      company: {
+        id: user.company_id,
+        name: user.company_name,
+        ...(user.country ? { country: user.country } : {}),
+        ...(user.currency ? { currency: user.currency } : {}),
+        ...(user.legal_country ? { legal_country: user.legal_country } : {}),
+      },
       // Extra claim: REM Finance can show the credit counter only where it applies.
       metered,
       ...(linkState ? { link_state: linkState } : {}),
