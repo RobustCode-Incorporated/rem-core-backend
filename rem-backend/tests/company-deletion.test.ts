@@ -29,7 +29,7 @@ beforeAll(async () => {
   process.env.STRIPE_SECRET_KEY = 'sk_test_dummy';
   mockPg = startPg();
   await mockPg.query(read('fixtures/base-schema.sql'));
-  for (const m of ['004_legal_invoices', '005_credit_notes', '006_fiscal_records', '006b_fiscal_records_lock']) await mockPg.query(read(`../migrations/${m}.sql`));
+  for (const m of ['004_legal_invoices', '005_credit_notes', '006_fiscal_records', '006b_fiscal_records_lock', '007_idempotency', '008_sale_seller', '009_stock_movements']) await mockPg.query(read(`../migrations/${m}.sql`));
   app = require('../src/app').default;
   cancel = jest.spyOn(require('../src/services/stripe.service').stripe.subscriptions, 'cancel');
 }, 60_000);

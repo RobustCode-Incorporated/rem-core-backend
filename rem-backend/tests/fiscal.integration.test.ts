@@ -101,7 +101,7 @@ suite('Clôtures, journal et archives sur un vrai PostgreSQL', () => {
       CREATE FUNCTION clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE AS 'SELECT pg_catalog.clock_timestamp() + shift FROM ${schema}.test_clock';
       CREATE FUNCTION transaction_timestamp() RETURNS timestamptz LANGUAGE sql STABLE AS 'SELECT pg_catalog.transaction_timestamp() + shift FROM ${schema}.test_clock'`);
     await sql.query(read('fixtures/base-schema.sql'));
-    for (const m of ['004_legal_invoices', '005_credit_notes', '006_fiscal_records']) await sql.query(read(`../migrations/${m}.sql`));
+    for (const m of ['004_legal_invoices', '005_credit_notes', '006_fiscal_records', '007_idempotency', '008_sale_seller', '009_stock_movements']) await sql.query(read(`../migrations/${m}.sql`));
 
     const pg = require('pg');
     const query = pg.Client.prototype.query;
