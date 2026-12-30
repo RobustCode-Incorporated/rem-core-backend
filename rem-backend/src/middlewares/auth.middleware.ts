@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { jwtSecret } from '../config/jwt';
+import { currentActor } from '../config/transaction';
 
 interface AuthenticatedRequest extends Request {
   user?: {
@@ -25,14 +26,15 @@ export const requireAuth = (req: Request, res: Response, next: NextFunction): vo
     if (!decoded?.companyId || !decoded?.id) throw new Error('Token sans entreprise.');
     
     // Extraction propre et typée du payload normalisé
-    (req as AuthenticatedRequest).user = {
+    const user = {
       id: decoded.id,
       companyId: decoded.companyId,
       role: decoded.role,
       email: decoded.email
     };
-    
-    next();
+    (req as AuthenticatedRequest).user = user;
+
+    currentActor.run(user, next);
   } catch (error: any) {
     console.error("❌ ERREUR VERIF TOKEN :", error.message);
     res.status(403).json({ error: 'Token invalide ou expiré.' });

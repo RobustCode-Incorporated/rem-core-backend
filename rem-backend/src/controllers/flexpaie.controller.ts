@@ -340,7 +340,7 @@ export const flexpaieWebhook = async (req: Request, res: Response): Promise<void
 
 // The scheduler's secret, as sent by the request: header X-Cron-Secret (POST,
 // external schedulers) or Authorization: Bearer <CRON_SECRET> (GET, Vercel Cron).
-function cronAuthorized(given: string): boolean {
+export function cronAuthorized(given: string): boolean {
   const secret = process.env.CRON_SECRET;
   if (!secret || secret.length < 16 || !given) return false;
   const a = Buffer.from(given);
@@ -348,7 +348,7 @@ function cronAuthorized(given: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function bearerToken(req: Request): string {
+export function bearerToken(req: Request): string {
   const match = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization || ''));
   return match ? match[1].trim() : '';
 }

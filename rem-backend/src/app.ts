@@ -14,6 +14,7 @@ import { stockRouter } from './routes/stock.routes';
 import { routeRouter } from './routes/route.routes';
 import { billingRouter } from './routes/billing.routes';
 import { companyRouter } from './routes/company.routes';
+import { fiscalRouter } from './routes/fiscal.routes';
 import { CREDITS_JOIN, NET_AMOUNT } from './services/creditNote.service';
 import { parseRate } from './services/companyLegal.service';
 import { runOnce } from './services/idempotency.service';
@@ -27,7 +28,7 @@ import { deleteCompany } from './controllers/company-deletion.controller';
 
 // IMPORT MIDDLEWARE D'AUTHENTIFICATION HARMONISÉ
 import { requireAuth } from './middlewares/auth.middleware'; 
-import { requireActiveCompany } from './middlewares/subscription.middleware';
+import { refuseClosedCompany, requireActiveCompany } from './middlewares/subscription.middleware';
 
 const logger = createLogger();
 const app = express();
@@ -70,6 +71,7 @@ app.use('/api/products', stockRouter); // Entrées, corrections et historique du
 app.use('/api/auth', authRouter);
 app.use('/api/resellers', resellerRouter);
 app.use('/api/analytics', analyticsRoutes);
+app.use('/api/fiscal', fiscalRouter); // Clôtures, journal, archives
 app.use('/api/route', routeRouter);
 app.use('/api/billing', billingRouter); // Abonnements FlexPaie (RDC : mobile money + carte)
 // Callback FlexPaie : public, le paiement n'est appliqué qu'après vérification auprès de FlexPaie.
@@ -77,7 +79,7 @@ app.post('/api/webhooks/flexpaie', flexpaieWebhook); // Proxy OSRM pour les itin
 
 // 💳 Routes de Facturation & Abonnements Stripe sécurisées
 // L'injection de requireAuth permet d'alimenter correctement req.user pour le contrôleur !
-app.post('/api/stripe/checkout', requireAuth, createCheckoutSession);
+app.post('/api/stripe/checkout', requireAuth, refuseClosedCompany, createCheckoutSession);
 app.delete('/api/stripe/cancel-account', requireAuth, deleteCompany);
 
 // Récupération du catalogue produits

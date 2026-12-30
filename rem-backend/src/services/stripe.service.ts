@@ -103,7 +103,7 @@ async function withCompany(
   const client = await db.connect();
   try {
     await client.query('BEGIN');
-    const found = await client.query(`${COMPANY} WHERE ${where} FOR UPDATE`, [value]);
+    const found = await client.query(`${COMPANY} WHERE ${where} AND closed_at IS NULL FOR UPDATE`, [value]);
     const outcome = found.rows[0] ? await apply(client, found.rows[0]) : 'ignored';
     await client.query('COMMIT');
     return outcome;

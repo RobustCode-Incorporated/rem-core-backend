@@ -1,3 +1,4 @@
+import { refuseClosedCompany } from '../middlewares/subscription.middleware';
 import { Router } from 'express';
 import { requireAuth } from '../middlewares/auth.middleware';
 import { onePaymentAtATime } from '../middlewares/payment.middleware';
@@ -11,6 +12,8 @@ import {
 } from '../controllers/flexpaie.controller';
 
 const router = Router();
+// Every route of a signed-in user, not the scheduler's: a closed company buys nothing any more.
+router.use(['/overview', '/flexpaie/trial', '/flexpaie/checkout', '/flexpaie/payments', '/finance-credits'], requireAuth, refuseClosedCompany);
 
 router.get('/overview', requireAuth, billingOverview);
 router.post('/flexpaie/trial', requireAuth, startFlexpaieTrial);

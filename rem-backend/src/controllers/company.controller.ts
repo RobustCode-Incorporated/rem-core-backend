@@ -98,9 +98,9 @@ export const updateProductVatRate = async (req: Request, res: Response): Promise
     return;
   }
   try {
-    const r = await db.query('UPDATE products SET vat_rate = $1 WHERE id = $2 AND company_id = $3 RETURNING id, vat_rate', [
+    const r = await withTransaction((client) => client.query('UPDATE products SET vat_rate = $1 WHERE id = $2 AND company_id = $3 RETURNING id, vat_rate', [
       rate, req.params.id, session(req).companyId,
-    ]);
+    ]));
     if (!r.rows[0]) throw new HttpError(404, 'Produit introuvable.');
     res.json(r.rows[0]);
   } catch (error) {

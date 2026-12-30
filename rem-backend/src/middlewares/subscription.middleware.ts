@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { createLogger } from '../config/logger';
+import { db } from '../config/db';
 import { hasAccess } from '../services/subscription.service';
 import { requireAuth } from './auth.middleware';
 
@@ -17,6 +18,22 @@ async function requireSubscription(req: Request, res: Response, next: NextFuncti
     res.status(402).json({ code: SUBSCRIPTION_REQUIRED, error: "L'abonnement de votre entreprise n'est pas actif." });
   } catch (error) {
     logger.error(error, "[ABONNEMENT] Vérification de l'accès impossible");
+    res.status(500).json({ error: 'Erreur serveur.' });
+  }
+}
+
+// A session lives 90 days, longer than a company that closes: its records stay, but no old session reads or changes them.
+// For the few routes that work without a subscription (settings, billing). The others are closed by hasAccess.
+export async function refuseClosedCompany(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const r = await db.query('SELECT closed_at IS NOT NULL AS closed FROM companies WHERE id = $1', [(req as any).user.companyId]);
+    if (!r.rows[0]?.closed) {
+      next();
+      return;
+    }
+    res.status(401).json({ code: 'COMPANY_CLOSED', error: 'Cet espace entreprise est fermé.' });
+  } catch (error) {
+    logger.error(error, "[ENTREPRISE] Vérification de l'état impossible");
     res.status(500).json({ error: 'Erreur serveur.' });
   }
 }
