@@ -32,7 +32,7 @@ export const createDocumentCreditNote = handle("Erreur lors de l'émission de l'
   const key = req.get('X-Idempotency-Key')?.trim();
   if (!key || key.length > 100) throw new HttpError(400, "En-tête X-Idempotency-Key manquant ou invalide.", 'IDEMPOTENCY_KEY_REQUIRED');
   const input = parseCreditNote(req.body);
-  const { replayed, ...data } = await withTransaction((c) => createCreditNote(c, user, documentId, input, { idempotencyKey: key }), user) as any;
+  const { replayed, ...data } = await withTransaction((c) => createCreditNote(c, user, documentId, input, { idempotencyKey: key })) as any;
   res.status(replayed ? 200 : 201).json({ success: true, data });
 });
 

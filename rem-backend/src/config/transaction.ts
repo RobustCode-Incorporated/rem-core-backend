@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'async_hooks';
 import type { PoolClient } from 'pg';
 import { db } from './db';
 
@@ -10,6 +11,8 @@ export class HttpError extends Error {
 
 /** The signed-in user. */
 export type Actor = { id?: string; role?: string; companyId?: string };
+/** Who sent the request being answered: set by requireAuth, read by every transaction. Empty for webhooks, jobs and scripts. */
+export const currentActor = new AsyncLocalStorage<Actor>();
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const uuid = (value?: string) => (UUID.test(value ?? '') ? value : null);
 
@@ -36,9 +39,10 @@ export async function setActor(client: Pick<PoolClient, 'query'>, actor: Actor, 
 /**
  * Runs fn on one dedicated connection between BEGIN and COMMIT. Statements sent through
  * db.query may each take a different connection of the pool: they are never one transaction.
- * actor: pass it whenever a signed-in user writes.
+ * Within a request, the signed-in user is its author: no caller has to remember it.
  */
-export async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>, actor?: Actor): Promise<T> {
+export async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+  const actor = currentActor.getStore();
   const client = await db.connect();
   let broken: Error | undefined;
   try {

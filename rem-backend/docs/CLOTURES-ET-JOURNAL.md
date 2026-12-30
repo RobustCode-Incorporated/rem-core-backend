@@ -35,7 +35,7 @@ Pour remettre l'archive d'une entreprise fermée : `npm run fiscal:archive -- <e
 
 ## Journal
 
-Écrit par des déclencheurs de la base, dans la transaction de l'action : aucun chemin ne peut l'oublier. L'application indique seulement qui agit (`withTransaction(fn, user)`). Sans auteur connu, `actor_id` est vide.
+Écrit par des déclencheurs de la base, dans la transaction de l'action : aucun chemin ne peut l'oublier. `requireAuth` retient l'utilisateur de la requête et `withTransaction` le transmet à la base. Une écriture hors transaction (`db.query`) est inscrite sans auteur : c'est le cas de la création d'un article tant que `feat/drc-ready` n'est pas fusionnée.
 
 Événements : `INVOICE_ISSUED`, `INVOICE_PAID`, `CREDIT_NOTE_ISSUED`, `SALE_CANCELLED`, `SALE_REOPENED`, `SALE_CHANGED` (ventes sans facture), `SETTINGS_CHANGED`, `PRODUCT_CREATED`, `PRODUCT_CHANGED`, `CLOSING_CREATED`, `ARCHIVE_EXPORTED`, `COMPANY_CLOSED`. `INVOICE_BASELINE` et `CREDIT_NOTE_BASELINE` reprennent une fois les pièces émises avant `006`.
 

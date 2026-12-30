@@ -1,7 +1,7 @@
 import { createHash } from 'crypto';
 import type { PoolClient } from 'pg';
 import { db } from '../config/db';
-import { Actor, withTransaction } from '../config/transaction';
+import { currentActor, withTransaction } from '../config/transaction';
 import { companyTimeZone } from './closing.service';
 import { zip } from './zip.service';
 
@@ -57,7 +57,8 @@ Cette archive n'est pas une attestation de l'administration fiscale.
 /** One dated, self-checking archive of everything recorded over a period (both days included). */
 export async function buildArchive(companyId: string, from: string, to: string) {
   // One snapshot for all the files: a sale made meanwhile is in none of them.
-  return withTransaction(async (client) => {
+  // Reads only, and the isolation level must be the first statement: no actor.
+  return currentActor.exit(() => withTransaction(async (client) => {
     await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
     const company = (await client.query('SELECT id, name, legal_name, legal_country, legal_nif, legal_rccm, closed_at FROM companies WHERE id = $1', [companyId])).rows[0];
     if (!company) return null;
@@ -117,13 +118,13 @@ export async function buildArchive(companyId: string, from: string, to: string) 
     files.push({ name: 'SHA256SUMS', data: Buffer.from(files.map((f) => `${sha256(f.data)}  ${f.name}\n`).join('')) });
     const data = zip(files, new Date(generatedAt));
     return { name: `REM-archive_${from}_${to}_${generatedAt.slice(0, 19).replace(/[-:]/g, '')}Z.zip`, data, sha256: sha256(data) };
-  });
+  }));
 }
 
 /** Writes in the log that this very file was handed over: a copy found later can be compared with it. */
-export async function logArchive(companyId: string, file: { name: string; data: Buffer; sha256: string }, from: string, to: string, actor?: Actor) {
+export async function logArchive(companyId: string, file: { name: string; data: Buffer; sha256: string }, from: string, to: string) {
   await withTransaction((client) => client.query(
     "SELECT rem_audit_append($1, 'ARCHIVE_EXPORTED', 'ARCHIVE', NULL, $2, NULL, $3::jsonb)",
     [companyId, file.name, JSON.stringify({ from, to, bytes: file.data.length, sha256: file.sha256 })],
-  ), actor);
+  ));
 }

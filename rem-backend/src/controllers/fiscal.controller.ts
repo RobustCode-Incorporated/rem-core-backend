@@ -52,7 +52,7 @@ export const getClosingById = admin(async (req, res, user) => {
 
 /** Closes what is finished without waiting for the night. The current day stays open: a sale is never refused. */
 export const createClosings = admin(async (_req, res, user) => {
-  res.json({ success: true, data: await closeDue(user.companyId, { actor: user, by: user.id, until: Date.now() + 40_000 }) });
+  res.json({ success: true, data: await closeDue(user.companyId, { by: user.id, until: Date.now() + 40_000 }) });
 });
 
 export const getAuditLog = admin(async (req, res, user) => {
@@ -75,7 +75,7 @@ export const createArchive = admin(async (req, res, user) => {
   if (!from || !to || from > to) throw new HttpError(400, 'Choisissez une période valide.', 'INVALID_DATE');
   const file = await buildArchive(user.companyId, from, to);
   if (process.env.VERCEL && file!.data.length > MAX_ARCHIVE_BYTES) throw new HttpError(413, 'Archive trop volumineuse : choisissez une période plus courte.', 'ARCHIVE_TOO_LARGE');
-  await logArchive(user.companyId, file!, from, to, user);
+  await logArchive(user.companyId, file!, from, to);
   res.set({ 'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename="${file!.name}"`, 'X-Archive-Sha256': file!.sha256, 'Cache-Control': 'no-store' });
   res.send(file!.data);
 });

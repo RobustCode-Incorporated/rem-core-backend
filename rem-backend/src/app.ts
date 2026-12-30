@@ -3,7 +3,6 @@ import cors from 'cors';
 import { createLogger } from './config/logger';
 import { db } from './config/db';
 import { jwtSecret } from './config/jwt';
-import { withTransaction } from './config/transaction';
 
 // Refuse to start without a real signing secret.
 jwtSecret();
@@ -107,11 +106,11 @@ app.post('/api/products', requireAuth, async (req: Request, res: Response): Prom
   }
 
   try {
-    const result = await withTransaction((client) => client.query(
+    const result = await db.query(
       `INSERT INTO products (name, purchase_price, selling_price, stock_quantity, min_stock_alert, currency, company_id, vat_rate) 
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
       [name, purchasePrice, sellingPrice, stockQuantity, minStockAlert, currency, company_id, vat]
-    ), (req as any).user);
+    );
     res.status(201).json(result.rows[0]);
   } catch (error) {
     logger.error(error, 'Erreur lors de la création du produit');

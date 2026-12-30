@@ -1,7 +1,7 @@
 import type { PoolClient } from 'pg';
 import { db } from '../config/db';
 import { createLogger } from '../config/logger';
-import { Actor, withTransaction } from '../config/transaction';
+import { withTransaction } from '../config/transaction';
 import { TIME_ZONES } from './invoice.service';
 
 /**
@@ -170,10 +170,10 @@ export async function closeNext(client: Queryable, companyId: string, options: {
 }
 
 /** Closes every finished period, oldest first, one short transaction each: a sale waits for one closing at most. */
-export async function closeDue(companyId: string, options: { actor?: Actor; by?: string; until?: number } = {}): Promise<{ closed: number; complete: boolean }> {
+export async function closeDue(companyId: string, options: { by?: string; until?: number } = {}): Promise<{ closed: number; complete: boolean }> {
   let closed = 0;
   while (Date.now() < (options.until ?? Infinity)) {
-    const done = await withTransaction((client) => closeNext(client, companyId, { by: options.by }), options.actor);
+    const done = await withTransaction((client) => closeNext(client, companyId, { by: options.by }));
     if (!done) return { closed, complete: true };
     closed += 1;
   }
