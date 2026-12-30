@@ -64,7 +64,7 @@ suite('Caisse centrale sur un vrai PostgreSQL', () => {
     const read = (f: string) => readFileSync(path.join(__dirname, f), 'utf8').replace(/public\./g, '');
     await sql.query(read('fixtures/base-schema.sql'));
     const files = readdirSync(path.join(__dirname, '../migrations')).filter((f) => /^\d{3}b?_.*\.sql$/.test(f) && f > '002').sort();
-    for (const f of [...files, '008_sale_seller.sql']) await sql.query(read(`../migrations/${f}`)); // 008 is re-runnable
+    for (const f of [...files, '008_sale_seller.sql', '009_stock_movements.sql']) await sql.query(read(`../migrations/${f}`)); // re-runnable
     const pg = require('pg');
     const query = pg.Client.prototype.query;
     pg.Client.prototype.query = function (text: any, ...rest: any[]) {
@@ -317,6 +317,173 @@ suite('Caisse centrale sur un vrai PostgreSQL', () => {
       const closed = await shop('CDF', false);
       expect((await sell(closed)).status).toBe(402);
       expect([await stock(s), await stock(closed)]).toEqual([[10, 10], [10, 10]]);
+    });
+  });
+
+  describe('Entrées, corrections et historique', () => {
+    let keys = 0;
+    const receive = (s: Shop, body: any, o: { key?: string | null; auth?: string; product?: string } = {}) =>
+      post(o.auth ?? s.admin, `/products/${o.product ?? s.p}/stock-receipts`, body, o.key === null ? undefined : o.key ?? `r${++keys}`);
+    const correct = (s: Shop, body: any, o: { key?: string; auth?: string; product?: string } = {}) =>
+      post(o.auth ?? s.admin, `/products/${o.product ?? s.p}/stock-corrections`, { reason: 'LOSS', ...body }, o.key ?? `c${++keys}`);
+    const history = (s: Shop, auth = s.admin, product = s.p, query = '') => get(auth, `/products/${product}/stock-movements${query}`);
+    const lines = async (s: Shop) => (await history(s)).movements.map((m: any) => [m.kind, m.quantity_before, m.change, m.quantity_after]);
+    /** Every line starts where the previous one ended, and the last one ends with the stock. */
+    const chained = async (s: Shop, start = 10) => {
+      const rows = (await sql.query('SELECT * FROM stock_movements WHERE product_id = $1 ORDER BY id', [s.p])).rows;
+      let at = start;
+      for (const r of rows) { expect(r.quantity_before).toBe(at); at = r.quantity_after; }
+      expect(at).toBe((await stock(s))[0]);
+      return rows.length;
+    };
+
+    it('tout vendre, recevoir, vendre encore : la réception s’ajoute, qui et pourquoi sont gardés', async () => {
+      const s = await shop();
+      const sale = (await sell(s, 10)).body;
+      expect((await sell(s)).body.code).toBe('OUT_OF_STOCK');
+      const r = await receive(s, { quantity: 6, note: ' BL-42 ' });
+      expect([r.status, r.body.before, r.body.stock]).toEqual([201, 0, 6]);
+      expect((await sell(s, 2)).status).toBe(201);
+      const h = await history(s);
+      expect(h.product).toMatchObject({ stock: 4, name: 'Savon', currency: 'CDF' });
+      expect(await lines(s)).toEqual([['SALE', 6, -2, 4], ['RECEIPT', 0, 6, 6], ['SALE', 10, -10, 0]]);
+      expect(h.movements[1]).toMatchObject({ note: 'BL-42', actor: `ADMIN N${n}`, new_purchase_price: null });
+      expect(h.movements[2]).toMatchObject({ document: sale.invoiceNumber });
+    });
+
+    it('nouveau prix d’achat : gardé dans l’historique, ni ventes ni demandes passées recalculées', async () => {
+      const s = await shop();
+      const { documentId } = (await sell(s, 1)).body;
+      const old = (await post(s.staff, '/resellers/restock-request', { items: [{ product_id: s.p, quantity: 2 }] })).body.docId;
+      const content = async () => (await sql.query('SELECT * FROM document_items WHERE document_id = ANY($1) ORDER BY id', [[documentId, old]])).rows;
+      const before = await content();
+      expect((await receive(s, { quantity: 1, purchasePrice: '650,50' })).status).toBe(201);
+      expect((await receive(s, { quantity: 1, purchasePrice: '650.5' })).status).toBe(201); // same price: nothing to note
+      const h = await history(s);
+      expect(h.product.purchase_price).toBe('650.50');
+      expect(h.movements.slice(0, 2).map((m: any) => [m.old_purchase_price, m.new_purchase_price])).toEqual([[null, null], ['500', '650.50']]);
+      expect([await content(), (await document(old)).total_amount]).toEqual([before, '1000']);
+    });
+
+    it('correction : quantité comptée, motif obligatoire, zéro possible, jamais négatif', async () => {
+      const s = await shop();
+      expect((await correct(s, { counted: 7, expected: 10, reason: 'BREAKAGE', note: 'Carton tombé' })).body).toMatchObject({ change: -3, stock: 7 });
+      expect((await correct(s, { counted: 9, expected: 7, reason: 'COUNT_ERROR' })).body).toMatchObject({ change: 2, stock: 9 });
+      expect((await correct(s, { counted: 0, expected: 9, reason: 'THEFT' })).body.stock).toBe(0);
+      for (const [body, code] of [
+        [{ counted: -1, expected: 0 }, 'INVALID_QUANTITY'], [{ counted: 1.5, expected: 0 }, 'INVALID_QUANTITY'], [{ counted: '3', expected: 0 }, 'INVALID_QUANTITY'], [{ counted: 3 }, 'INVALID_QUANTITY'],
+        [{ counted: 1, expected: 0, reason: '' }, 'REASON_REQUIRED'], [{ counted: 1, expected: 0, reason: 'OTHER' }, 'REASON_REQUIRED'],
+      ] as [any, string][]) expect((await correct(s, body)).body.code).toBe(code);
+      for (const body of [{ quantity: 0 }, { quantity: -5 }, { quantity: 2.5 }, { quantity: '5' }, { quantity: 1000001 }, {}]) expect((await receive(s, body)).body.code).toBe('INVALID_QUANTITY');
+      expect((await receive(s, { quantity: 1, purchasePrice: '-1' })).body.code).toBe('INVALID_PRICE');
+      expect((await history(s)).movements.map((m: any) => m.reason)).toEqual(['THEFT', 'COUNT_ERROR', 'BREAKAGE']);
+      expect((await stock(s))[0]).toBe(0);
+    });
+
+    it('une vente pendant le comptage n’est pas effacée : la correction est refusée, puis refaite', async () => {
+      const s = await shop();
+      await sell(s, 2);
+      expect((await correct(s, { counted: 9, expected: 10 })).body.code).toBe('STOCK_CHANGED');
+      expect((await stock(s))[0]).toBe(8);
+      expect((await correct(s, { counted: 7, expected: 8 })).body.stock).toBe(7);
+    });
+
+    it('réceptions, corrections et ventes en même temps : rien de perdu, historique continu', async () => {
+      const s = await shop();
+      const r = await Promise.all([
+        ...Array.from({ length: 12 }, () => sell(s)), ...Array.from({ length: 5 }, () => receive(s, { quantity: 4 })), ...Array.from({ length: 4 }, () => correct(s, { counted: 9, expected: 10 })),
+      ]);
+      expect(r.every((x) => [201, 409].includes(x.status))).toBe(true);
+      const done = (from: number, to: number) => r.slice(from, to).filter((x) => x.status === 201).length;
+      expect(done(12, 17)).toBe(5);
+      const central = (await stock(s))[0];
+      expect(central).toBeGreaterThanOrEqual(0);
+      expect(central).toBe(10 - done(0, 12) + 20 - done(17, 21));
+      expect(await chained(s)).toBe(done(0, 21));
+    });
+
+    it('envoyée deux fois : comptée une fois ; sans clé : refusée ; la clé ne sert pas à un autre article', async () => {
+      const s = await shop();
+      const r = await Promise.all(Array.from({ length: 6 }, () => receive(s, { quantity: 5 }, { key: 'same' })));
+      expect(r.map((x) => x.body.stock)).toEqual(Array(6).fill(15));
+      expect((await receive(s, { quantity: 5 }, { key: 'same' })).body.replayed).toBe(true);
+      expect((await receive(s, { quantity: 6 }, { key: 'same' })).body.code).toBe('IDEMPOTENCY_MISMATCH');
+      expect((await receive(s, { quantity: 5 }, { key: 'same', product: s.q })).body).toMatchObject({ productId: s.q, stock: 15 });
+      expect((await receive(s, { quantity: 5 }, { key: null })).body.code).toBe('IDEMPOTENCY_KEY_REQUIRED');
+      const c = [await correct(s, { counted: 12, expected: 15 }, { key: 'count' }), await correct(s, { counted: 12, expected: 15 }, { key: 'count' })];
+      expect(c.map((x) => [x.status, x.body.stock])).toEqual([[201, 12], [201, 12]]);
+      expect(await chained(s)).toBe(2);
+    });
+
+    it('administrateur de l’entreprise seulement, y compris pour lire ; 402 sans accès', async () => {
+      const a = await shop(), b = await shop(), closed = await shop('CDF', false);
+      expect((await receive(a, { quantity: 5 }, { auth: a.staff })).status).toBe(403);
+      expect((await correct(a, { counted: 5, expected: 10 }, { auth: a.staff })).status).toBe(403);
+      expect((await history(a, a.staff)).code).toBe('FORBIDDEN');
+      expect((await receive(b, { quantity: 5 }, { product: a.p })).status).toBe(404);
+      expect((await correct(b, { counted: 5, expected: 10 }, { product: a.p })).status).toBe(404);
+      expect((await history(b, b.admin, a.p)).code).toBe('NOT_FOUND');
+      expect((await receive(b, { quantity: 5 }, { product: 'x' })).status).toBe(404);
+      expect((await receive(closed, { quantity: 5 })).status).toBe(402);
+      expect([await stock(a), await stock(closed)]).toEqual([[10, 10], [10, 10]]);
+    });
+
+    it('historique : article créé, avoir, annulation et transferts ; rien des dépôts des revendeurs', async () => {
+      const s = await shop();
+      const created = (await post(s.admin, '/products', { name: 'Huile', purchasePrice: 1, sellingPrice: 2, stockQuantity: 8, minStockAlert: 1, currency: 'CDF' })).body;
+      expect((await history(s, s.admin, created.id)).movements).toMatchObject([{ kind: 'INITIAL', quantity_before: 0, change: 8, quantity_after: 8 }]);
+      expect((await post(s.admin, '/products', { name: 'X', purchasePrice: 1, sellingPrice: 2, stockQuantity: -8 })).status).toBe(400);
+      const invoiced = (await sell(s, 3)).body.documentId;
+      await credit(s, invoiced, {}, 'h');
+      await sql.query('UPDATE companies SET legal_name = NULL WHERE id = $1', [s.id]);
+      await put(s, (await sell(s, 1)).body.documentId, 'CANCELLED');
+      const { docId } = (await post(s.staff, '/resellers/restock-request', { items: [{ product_id: s.p, quantity: 4 }] })).body;
+      await put(s, docId, 'PAID');
+      await sell(s, 1, { auth: s.staff });
+      expect(await lines(s)).toEqual([['TRANSFER', 10, -4, 6], ['SALE_CANCELLED', 9, 1, 10], ['SALE', 10, -1, 9], ['CREDIT_NOTE', 7, 3, 10], ['SALE', 10, -3, 7]]);
+      const [first] = (await history(s)).movements;
+      expect(first).toMatchObject({ reseller: 'Revendeur', document: (await document(docId)).number });
+      expect((await history(s, s.admin, s.p, `?before=${first.id}`)).movements).toHaveLength(4);
+      await chained(s);
+    });
+
+    it('une vente refusée ne laisse aucune ligne', async () => {
+      const s = await shop();
+      await post(s.admin, '/sales/retail-checkout', { client: { name: 'C' }, items: [{ product_id: s.p, quantity: 1 }, { product_id: s.q, quantity: 11 }] });
+      expect((await one('SELECT count(*)::int n FROM stock_movements WHERE company_id = $1', [s.id])).n).toBe(0);
+    });
+
+    it('l’historique ne se modifie ni ne s’efface, sauf avec toute l’entreprise', async () => {
+      const s = await shop();
+      await receive(s, { quantity: 1 });
+      for (const q of ['UPDATE stock_movements SET change = 5', 'DELETE FROM stock_movements', 'TRUNCATE stock_movements']) await expect(sql.query(q)).rejects.toThrow('cannot be changed');
+      const { id } = await one("INSERT INTO companies (name, country, currency) VALUES ('Fermée', 'CD', 'CDF') RETURNING id");
+      await sql.query("INSERT INTO stock_movements (company_id, product_id, kind, quantity_before, change, quantity_after) VALUES ($1, $1, 'RECEIPT', 0, 1, 1)", [id]);
+      await sql.query('DELETE FROM companies WHERE id = $1', [id]);
+      expect((await one('SELECT count(*)::int n FROM stock_movements WHERE company_id = $1', [id])).n).toBe(0);
+    });
+  });
+
+  describe('Réassort', () => {
+    it('annuler un réassort dont les articles sont vendus est refusé ; sinon tout revient', async () => {
+      const s = await shop();
+      const { docId } = (await post(s.staff, '/resellers/restock-request', { items: [{ product_id: s.p, quantity: 4 }] })).body;
+      expect((await put(s, docId, 'PAID')).status).toBe(200);
+      expect((await sell(s, 12, { auth: s.staff })).status).toBe(201);
+      const r = await put(s, docId, 'CANCELLED');
+      expect([r.status, r.body.code]).toEqual([409, 'RESTOCK_SOLD']);
+      expect(r.body.error).toContain('Savon');
+      expect([await stock(s), (await document(docId)).status]).toEqual([[6, 2], 'PAID']);
+      await sql.query('UPDATE reseller_stocks SET quantity = 4 WHERE reseller_id = $1', [s.staffId]);
+      expect((await put(s, docId, 'CANCELLED')).status).toBe(200);
+      expect(await stock(s)).toEqual([10, 0]);
+    });
+
+    it('vingt demandes au même instant : vingt numéros', async () => {
+      const s = await shop();
+      const r = await Promise.all(Array.from({ length: 20 }, () => post(s.staff, '/resellers/restock-request', { items: [{ product_id: s.p, quantity: 1 }] })));
+      expect(r.map((x) => x.status)).toEqual(Array(20).fill(201));
+      expect((await one('SELECT count(DISTINCT number)::int n FROM documents WHERE company_id = $1', [s.id])).n).toBe(20);
     });
   });
 });

@@ -1,9 +1,9 @@
 import { Request, Response } from 'express';
 import { db } from '../config/db';
 import { createLogger } from '../config/logger';
-import { randomBytes } from 'crypto';
 import { HttpError, withTransaction } from '../config/transaction';
 import { runOnce } from '../services/idempotency.service';
+import { reference, restockReference } from '../services/reference';
 import { returnStock, takeStock } from '../services/stock.service';
 import {
   SaleLine, canBeInvoiced, documentCurrencySql, getInvoice, issueIfPossible, issueInvoice, loadCompany, loadProductLine, priceSale, saveSale,
@@ -15,9 +15,6 @@ const logger = createLogger();
 
 /** Sold by an administrator from the central depot. An older sale without a recorded seller is not presented as one. */
 const CENTRAL_TILL = "(d.reseller_id IS NULL AND d.seller_id IS NOT NULL AND d.type::text <> 'RESTOCK_REQUEST')";
-
-/** Internal reference of a document (the legal number is invoice_number, given when the invoice is issued). */
-const reference = (prefix: string) => `${prefix}-${Date.now().toString().slice(-6)}${randomBytes(2).toString('hex').toUpperCase()}`;
 
 const text = (value: unknown, max: number): string | null => {
   const t = typeof value === 'string' ? value.trim().slice(0, max) : '';
@@ -87,12 +84,11 @@ export const processRetailCheckout = async (req: Request, res: Response): Promis
         clientId = created.rows[0].id;
       }
 
-      // 2. Déduction du stock : le dépôt du revendeur, ou le dépôt central pour l'administrateur
+      // 2. Articles et prix
       const lines: SaleLine[] = [];
       for (const item of [...items].sort((a, b) => String(a?.product_id).localeCompare(String(b?.product_id)))) {
         lines.push(await loadProductLine(client, companyId, item?.product_id, item?.quantity));
       }
-      await takeStock(client, companyId, resellerId, lines);
 
       // 3. Vente payée immédiatement, montants figés, puis facture si l'identité légale est complète
       const priced = priceSale(lines, company, 'SALE');
@@ -103,6 +99,8 @@ export const processRetailCheckout = async (req: Request, res: Response): Promis
         [companyId, resellerId, clientId, docNumber, priced.total, user.id]
       );
       const documentId = docRes.rows[0].id as string;
+      // Déduction du stock : le dépôt du revendeur, ou le dépôt central pour l'administrateur. En rupture, tout est annulé.
+      await takeStock(client, companyId, resellerId, lines, { kind: 'SALE', actorId: user.id, documentId });
       await saveSale(client, documentId, lines, priced, company);
       const invoice = await issueIfPossible(client, companyId, documentId, customer);
       return { status: 201, body: { documentId, totalAmount: priced.total, currency: priced.currency, invoiceNumber: invoice.invoiceNumber ?? null } };
@@ -155,11 +153,11 @@ export const createSalesDocument = async (req: Request, res: Response): Promise<
       }
       const priced = priceSale(lines, company, type);
 
-      const prefix = type === 'QUOTE' ? 'DEVIS' : type === 'RESTOCK_REQUEST' ? 'RESTOCK' : 'FACT';
+      const number = type === 'RESTOCK_REQUEST' ? restockReference() : reference(type === 'QUOTE' ? 'DEVIS' : 'FACT');
       const docRes = await client.query(
         `INSERT INTO documents (company_id, client_id, type, number, status, total_amount, reseller_id, seller_id)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
-        [companyId, clientId || null, type, reference(prefix), status, priced.total, finalResellerId, user.id]
+        [companyId, clientId || null, type, number, status, priced.total, finalResellerId, user.id]
       );
       const docId = docRes.rows[0].id as string;
       await saveSale(client, docId, lines, priced, company);
@@ -168,7 +166,7 @@ export const createSalesDocument = async (req: Request, res: Response): Promise<
         // A sale assigned to a reseller is the reseller's: it takes the goods where a cancellation or a credit note puts
         // them back, in the reseller's depot. Everything else an administrator records leaves the central depot.
         const depot = user.role !== 'STAFF' && type === 'RESTOCK_REQUEST' ? null : finalResellerId;
-        await takeStock(client, companyId, depot, lines);
+        await takeStock(client, companyId, depot, lines, { kind: type === 'RESTOCK_REQUEST' ? 'TRANSFER' : 'SALE', actorId: user.id, documentId: docId });
       }
       const invoice = status === 'PAID' && canBeInvoiced(type) ? await issueIfPossible(client, companyId, docId) : null;
       return {
@@ -273,22 +271,27 @@ export const updateDocumentStatus = async (req: Request, res: Response): Promise
       // Goods leave the depot when a document becomes paid, and come back when it stops being paid.
       if (newStatus === 'PAID') {
         if (type === 'RESTOCK_REQUEST') {
-          await takeStock(client, companyId, null, goods);
-          if (resellerId) await returnStock(client, companyId, resellerId, goods);
+          const why = { kind: 'TRANSFER' as const, actorId: user.id, documentId: id };
+          await takeStock(client, companyId, null, goods, why);
+          if (resellerId) await returnStock(client, companyId, resellerId, goods, why);
         } else {
-          await takeStock(client, companyId, resellerId, goods);
+          await takeStock(client, companyId, resellerId, goods, { kind: 'SALE', actorId: user.id, documentId: id });
         }
       }
 
       else if (oldStatus === 'PAID') {
         if (type === 'RESTOCK_REQUEST') {
-          await returnStock(client, companyId, null, goods);
-          for (const item of goods) {
-            if (!item.productId || !resellerId) continue;
-            await client.query(`UPDATE public.reseller_stocks SET quantity = quantity - $1 WHERE reseller_id = $2 AND product_id = $3`, [item.quantity, resellerId, item.productId]);
+          const why = { kind: 'TRANSFER_CANCELLED' as const, actorId: user.id, documentId: id };
+          // Same order of depots as an approval: central, then reseller. A refusal undoes both.
+          await returnStock(client, companyId, null, goods, why);
+          if (resellerId) {
+            await takeStock(client, companyId, resellerId, goods, why).catch((error) => {
+              if (error?.code !== 'OUT_OF_STOCK') throw error;
+              throw new HttpError(409, `Annulation impossible : le revendeur n'a plus tous ces articles. ${error.message}`, 'RESTOCK_SOLD');
+            });
           }
         } else {
-          await returnStock(client, companyId, resellerId, goods);
+          await returnStock(client, companyId, resellerId, goods, { kind: 'SALE_CANCELLED', actorId: user.id, documentId: id });
         }
       }
 

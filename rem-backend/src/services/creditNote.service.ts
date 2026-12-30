@@ -176,7 +176,8 @@ export async function createCreditNote(
 
   // Each unit is credited once, so it comes back in stock once at most. Same place as a cancelled sale.
   if (input.restock) {
-    await returnStock(client, user.companyId, doc.reseller_id, lines.map((l) => ({ productId: l.source.productId, quantity: l.quantity })));
+    await returnStock(client, user.companyId, doc.reseller_id, lines.map((l) => ({ productId: l.source.productId, quantity: l.quantity })),
+      { kind: 'CREDIT_NOTE', actorId: user.id, documentId: doc.id });
   }
 
   // The issuer as it is today; the customer and the reason for not charging VAT as on the invoice.

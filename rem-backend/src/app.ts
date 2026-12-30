@@ -10,12 +10,14 @@ import { salesRouter } from './routes/sales.routes';
 import { authRouter } from './routes/auth.routes';
 import { resellerRouter } from './routes/reseller.routes';
 import analyticsRoutes from './routes/analytics.routes';
+import { stockRouter } from './routes/stock.routes';
 import { routeRouter } from './routes/route.routes';
 import { billingRouter } from './routes/billing.routes';
 import { companyRouter } from './routes/company.routes';
 import { CREDITS_JOIN, NET_AMOUNT } from './services/creditNote.service';
 import { parseRate } from './services/companyLegal.service';
 import { runOnce } from './services/idempotency.service';
+import { recordInitialStock } from './services/stock.service';
 import { HttpError } from './config/transaction';
 import { flexpaieWebhook } from './controllers/flexpaie.controller';
 
@@ -64,6 +66,7 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 // Données métier : réservées aux entreprises dont l'accès est ouvert (402 sinon).
 app.use(['/api/sales', '/api/resellers', '/api/analytics', '/api/products'], requireActiveCompany);
 app.use('/api/sales', salesRouter); 
+app.use('/api/products', stockRouter); // Entrées, corrections et historique du stock central
 app.use('/api/auth', authRouter);
 app.use('/api/resellers', resellerRouter);
 app.use('/api/analytics', analyticsRoutes);
@@ -110,12 +113,22 @@ app.post('/api/products', requireAuth, async (req: Request, res: Response): Prom
     return;
   }
 
+  // Whole units; empty = none yet.
+  if (stockQuantity !== undefined && stockQuantity !== null && !(isNumber(stockQuantity) && Number.isInteger(Number(stockQuantity)))) {
+    res.status(400).json({ error: 'Quantité en stock invalide.' });
+    return;
+  }
+
   try {
-    const { status, body } = await runOnce(req, 'products', async (client) => ({ status: 201, body: (await client.query(
+    const { status, body } = await runOnce(req, 'products', async (client) => {
+      const product = (await client.query(
       `INSERT INTO products (name, purchase_price, selling_price, stock_quantity, min_stock_alert, currency, company_id, vat_rate) 
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
       [name, purchasePrice, sellingPrice, stockQuantity, minStockAlert, currency, company_id, vat]
-    )).rows[0] }));
+      )).rows[0];
+      await recordInitialStock(client, company_id, product.id, product.stock_quantity ?? 0, (req as any).user.id);
+      return { status: 201, body: product };
+    });
     res.status(status).json(body);
   } catch (error) {
     if (error instanceof HttpError) {

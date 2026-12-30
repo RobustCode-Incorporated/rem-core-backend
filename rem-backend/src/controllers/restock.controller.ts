@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { db } from '../config/db';
 import { HttpError, withTransaction } from '../config/transaction';
 import { runOnce } from '../services/idempotency.service';
+import { restockReference } from '../services/reference';
 import { returnStock, takeStock } from '../services/stock.service';
 import { parseQuantity } from '../services/invoice.service';
 import { createLogger } from '../config/logger';
@@ -25,7 +26,7 @@ export const requestRestock = async (req: Request, res: Response): Promise<void>
   try {
     const { status, body } = await runOnce(req, 'resellers.restock-request', async (client) => {
       // 1. Création du document de type RESTOCK_REQUEST (Brouillon)
-      const docNumber = `RESTOCK-${Date.now().toString().slice(-6)}`;
+      const docNumber = restockReference();
       const docQuery = `
         INSERT INTO public.documents (company_id, reseller_id, type, number, status, total_amount)
         VALUES ($1, $2, 'RESTOCK_REQUEST', $3, 'DRAFT', 0)
@@ -110,8 +111,9 @@ export const validateRestock = async (req: Request, res: Response): Promise<void
 
       // 3. Transfert (Admin -> Revendeur) : jamais sous zéro, même pendant une vente à la caisse centrale
       const goods = items.rows.map((i) => ({ productId: i.product_id as string | null, quantity: i.quantity as number }));
-      await takeStock(client, company_id, null, goods);
-      await returnStock(client, company_id, reseller_id, goods);
+      const why = { kind: 'TRANSFER' as const, actorId: (req as any).user.id, documentId: id };
+      await takeStock(client, company_id, null, goods, why);
+      await returnStock(client, company_id, reseller_id, goods, why);
 
       // 4. Clôturer le document en changeant le statut à 'PAID'
       await client.query(
